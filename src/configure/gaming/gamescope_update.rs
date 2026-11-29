@@ -39,9 +39,10 @@
 //!   --syncdeps`), which cannot write to `/usr`. Missing ones are reported up
 //!   front with the `deploytix update` command that adds them.
 //!
-//! The guard hook still applies inside the update chroot: `artix-chroot`
-//! bind-mounts the host `/run`, so the flag the utility raises is visible to
-//! the hook running against the new set.
+//! The guard hook still applies inside the update chroot: `deploytix update`
+//! binds the host's `/run/deploytix` into it
+//! ([`crate::immutable::HOST_RUNTIME_BINDS`]), so the flag the utility raises
+//! is visible to the hook running against the new set.
 
 use crate::config::DeploymentConfig;
 use crate::utils::command::CommandRunner;

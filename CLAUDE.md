@@ -122,8 +122,11 @@ the canonical PKGBUILD (`DEPLOYTIX_GAMESCOPE_SOURCE` points it at the cache), te
 package headless with its own WSI layer (`vkcube` under its gamescope), installs, then
 pushes the merge. A conflicting merge exits 3 and changes nothing. Its files ship in
 `deploytix-git`; older installs wrote them unowned, so `pacman_cmds` passes `--overwrite`
-for exactly `PACKAGED_PATHS`. Keep the canonical PKGBUILD's meson options in sync with
-`vendor/gamescope/pkg/PKGBUILD`.
+for exactly `PACKAGED_PATHS`. The guard hook runs inside the update chroot, so both
+backends bind the host's `/run/deploytix` (its go-ahead flag) into it
+(`immutable::HOST_RUNTIME_BINDS`). The menu entry passes `--pause`; each run logs to
+`~/.cache/deploytix/gamescope-update.log`. Keep the canonical PKGBUILD's meson options
+in sync with `vendor/gamescope/pkg/PKGBUILD`.
 
 **Install pipeline as data**: `Installer::pipeline()` returns the ordered
 `Vec<Step>` this config calls for; `run_phases()` loops over it and derives

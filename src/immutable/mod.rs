@@ -118,6 +118,25 @@ pub const INITRAMFS_OWNED_MOUNTPOINTS: &[&str] = &["/", "/usr", "/etc"];
 /// every rollback target, immediately.
 pub const SHARED_LIVE_MOUNTS: &[&str] = &["/var", "/home", "/boot"];
 
+/// Host runtime directories a transaction's chroot sees, bound (not rbound,
+/// so deploytix's own mounts under them stay out) at the same path.
+///
+/// `/run/deploytix` holds the gamescope updater's go-ahead flag
+/// (`/run/deploytix/gamescope-update-in-progress`), which the
+/// `deploytix-gamescope-guard` pacman hook — running inside the chroot — must
+/// see to let the rebuilt gamescope through. `/run` is tmpfs, so the flag
+/// never outlives a reboot; the set's own `/run` is an empty directory.
+pub const HOST_RUNTIME_BINDS: &[&str] = &["/run/deploytix"];
+
+/// Shell (expects the chroot's root in `$t`) that binds [`HOST_RUNTIME_BINDS`]
+/// into it, creating each on the host first so the bind always has a source.
+pub fn host_runtime_binds_sh() -> String {
+    HOST_RUNTIME_BINDS
+        .iter()
+        .map(|d| format!("mkdir -p \"{d}\" \"$t{d}\"; mount --bind \"{d}\" \"$t{d}\"; "))
+        .collect()
+}
+
 /// The shared mounts a rollback cannot repair and the system needs in order to
 /// boot at all.
 ///

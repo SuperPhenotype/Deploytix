@@ -44,12 +44,17 @@
 # is a shared writable subvolume on both backends.
 #
 # Usage:
-#   deploytix-update-gamescope [--check] [--force]
+#   deploytix-update-gamescope [--check] [--force] [--pause]
 #
 #   --check   Only report whether an update is available (exit 0 = update
 #             available, exit 10 = already up to date); merge, build and
 #             install nothing.
 #   --force   Rebuild and reinstall even if already at the latest commit.
+#   --pause   Wait for Enter before exiting, so the result stays readable in
+#             a terminal window that closes on exit (the menu entry uses it).
+#
+# Every run except --check writes its output to
+# ~/.cache/deploytix/gamescope-update.log as well.
 #
 # Exit status 3 means Valve's changes conflict with the fork's patches.
 
@@ -60,6 +65,7 @@ PKGBUILD_SRC="/usr/share/deploytix/gamescope/PKGBUILD"
 GUARD_FLAG="/run/deploytix/gamescope-update-in-progress"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/deploytix"
 BUILD_DIR="$CACHE_DIR/gamescope-update"
+LOG="$CACHE_DIR/gamescope-update.log"
 SRC_DIR="$CACHE_DIR/gamescope-src"
 REMOTE="https://github.com/SuperPhenotype/gamescope.git"
 BRANCH="gamescope-ba"
@@ -83,7 +89,7 @@ err()  { printf '\033[1;31m==> ERROR:\033[0m %s\n' "$*" >&2; }
 
 usage() {
     cat <<'EOF'
-Usage: deploytix-update-gamescope [--check] [--force]
+Usage: deploytix-update-gamescope [--check] [--force] [--pause]
 
 Merges Valve's latest gamescope changes into the Deploytix fork, builds it
 with the exact meson options used at install time, tests the build, installs
@@ -99,20 +105,58 @@ Options:
   --check   Only report whether an update is available (exit 0 = update
             available, exit 10 = already up to date); change nothing.
   --force   Rebuild and reinstall even if already at the latest commit.
+  --pause   Wait for Enter before exiting.
   --help    Show this help.
 EOF
 }
 
 CHECK_ONLY=0
 FORCE=0
+PAUSE=0
 for arg in "$@"; do
     case "$arg" in
         --check) CHECK_ONLY=1 ;;
         --force) FORCE=1 ;;
+        --pause) PAUSE=1 ;;
         -h|--help) usage; exit 0 ;;
         *) err "unknown option: $arg"; usage >&2; exit 2 ;;
     esac
 done
+
+# ── Exit handling ───────────────────────────────────────────────────────────
+# One handler for every exit path: it drops the guard flag if it is raised
+# (see the install step), states how the run ended, and with --pause waits
+# for Enter so a terminal opened from the menu doesn't close on the result.
+GUARD_RAISED=0
+on_exit() {
+    local rc=$?
+    if (( GUARD_RAISED )); then
+        sudo rm -f "$GUARD_FLAG" || true
+        GUARD_RAISED=0
+    fi
+    if (( ! CHECK_ONLY )); then
+        echo
+        if (( rc == 0 )); then
+            msg "Finished."
+        else
+            err "The gamescope update did not complete (exit $rc). The installed gamescope is unchanged."
+        fi
+        msg2 "Log: $LOG"
+    fi
+    if (( PAUSE )); then
+        printf '\nPress Enter to close this window.'
+        { read -r _ < /dev/tty; } 2>/dev/null || true
+    fi
+    exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if (( ! CHECK_ONLY )); then
+    mkdir -p "$CACHE_DIR"
+    exec > >(tee "$LOG") 2>&1
+fi
 
 # ── Immutable detection ─────────────────────────────────────────────────────
 # Either backend marker means the running / and /usr are read-only and pacman
@@ -428,19 +472,17 @@ msg2 "Test passed."
 # The flag must never outlive this script: if it lingered (e.g. Ctrl-C while
 # pacman is waiting or running), the guard hook would wave through the AUR
 # gamescope installs it exists to block.  The EXIT trap removes it on every
-# exit path; the INT/TERM traps convert those signals into an exit so the
-# EXIT trap is guaranteed to run.  (/run is tmpfs, so even an unkillable
+# exit path (on_exit); the INT/TERM traps convert those signals into an exit
+# so the EXIT trap is guaranteed to run.  (/run is tmpfs, so even an unkillable
 # SIGKILL leaves the flag behind only until reboot.)
 #
 # On an immutable system the guard hook runs inside the chroot that
-# `deploytix update` sets up; artix-chroot bind-mounts the host's /run into it,
-# so the flag below is visible there and the transaction is let through.
-remove_guard_flag() { sudo rm -f "$GUARD_FLAG"; }
+# `deploytix update` sets up; deploytix binds the host's /run/deploytix into it
+# (immutable::HOST_RUNTIME_BINDS), so the flag below is visible there and the
+# transaction is let through.
 msg "Installing $(basename "$pkgfile")..."
 sudo mkdir -p "$(dirname "$GUARD_FLAG")"
-trap remove_guard_flag EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+GUARD_RAISED=1
 sudo touch "$GUARD_FLAG"
 rc=0
 if (( IMMUTABLE )); then
@@ -451,8 +493,8 @@ if (( IMMUTABLE )); then
 else
     sudo pacman -U --noconfirm "$pkgfile" || rc=$?
 fi
-remove_guard_flag
-trap - EXIT INT TERM
+sudo rm -f "$GUARD_FLAG"
+GUARD_RAISED=0
 if (( rc != 0 )); then
     if (( IMMUTABLE )); then
         err "deploytix update failed (exit $rc); the running system is unchanged."

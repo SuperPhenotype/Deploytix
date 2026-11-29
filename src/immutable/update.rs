@@ -109,7 +109,7 @@ pub fn mount_set_cmd(devices: &ImmutableDevices, id: &str) -> String {
          mount -t btrfs -o subvol={usr},rw,noatime,compress=zstd {usr_fs} \"$t/usr\"; \
          mount -t btrfs -o subvol={etc},rw,noatime,compress=zstd {root_fs} \"$t/etc\"; \
          for d in {shared}; do mkdir -p \"$t/$d\"; mount --rbind \"/$d\" \"$t/$d\"; done; \
-         {writable_binds}true",
+         {writable_binds}{runtime_binds}true",
         target = target,
         shared = crate::immutable::SHARED_LIVE_MOUNTS
             .iter()
@@ -122,6 +122,7 @@ pub fn mount_set_cmd(devices: &ImmutableDevices, id: &str) -> String {
         root_fs = devices.root_fs,
         usr_fs = devices.usr_fs,
         writable_binds = writable_binds,
+        runtime_binds = crate::immutable::host_runtime_binds_sh(),
     )
 }
 
@@ -762,6 +763,15 @@ mod tests {
         // /var, /home and /boot are shared via rbind.
         assert!(s.contains("mount --rbind \"/$d\""));
         assert_valid_shell(&s);
+    }
+
+    /// The gamescope guard hook runs inside the chroot and must see the
+    /// updater's flag in the host's /run/deploytix.
+    #[test]
+    fn the_set_chroot_sees_the_hosts_deploytix_runtime_dir() {
+        let s = mount_set_cmd(&devices(), "42");
+        assert!(s.contains("mount --bind \"/run/deploytix\" \"$t/run/deploytix\""));
+        assert!(!s.contains("--rbind \"/run"));
     }
 
     /// Without these binds a package installing into /opt or /srv writes into
