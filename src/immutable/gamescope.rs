@@ -66,6 +66,8 @@ pub struct GamescopeOptions {
 pub enum Outcome {
     /// Nothing to do: the installed gamescope is built from the latest commit.
     UpToDate,
+    /// A dry run: the build step was only shown, so nothing is known.
+    DryRun,
     /// The package was installed into a new set, active after a reboot.
     Staged { package: String },
 }
@@ -75,6 +77,7 @@ impl Outcome {
     pub fn summary(&self) -> String {
         match self {
             Self::UpToDate => "gamescope is already built from the latest commit.".to_string(),
+            Self::DryRun => "Dry run: nothing was built or installed.".to_string(),
             Self::Staged { package } => {
                 format!("{} staged. Reboot to activate it.", package_name(package))
             }
@@ -90,7 +93,7 @@ pub fn run(cmd: &CommandRunner, user: &BuildUser, opts: &GamescopeOptions) -> Re
     }
     info!("[gamescope] Building as {}", user.name);
     let Some(build) = cmd.run_streaming(as_user(user, &args)?, &label(user, &args))? else {
-        return Ok(Outcome::UpToDate); // dry run
+        return Ok(Outcome::DryRun);
     };
     if build.cancelled {
         return Err(DeploytixError::UserCancelled);
