@@ -236,15 +236,13 @@ fn short_hash(hash: &str) -> String {
 
 /// Shell that mounts the inactive slot's root LV read-write at its target and
 /// rbinds the shared `/var`, `/home`, `/boot` so `artix-chroot` can run pacman
-/// and mkinitcpio against it, and binds [`crate::immutable::HOST_RUNTIME_BINDS`].
+/// and mkinitcpio against it.
 fn mount_target_cmd(vg: &str, root_lv: &str, slot: &str) -> String {
     let t = target_dir(slot);
     let dev = lv_path(vg, root_lv);
     format!(
         "set -e; t={t}; mkdir -p \"$t\"; mount {dev} \"$t\"; \
-         for d in var home boot; do mkdir -p \"$t/$d\"; mount --rbind \"/$d\" \"$t/$d\"; done; \
-         {binds}true",
-        binds = crate::immutable::host_runtime_binds_sh(),
+         for d in var home boot; do mkdir -p \"$t/$d\"; mount --rbind \"/$d\" \"$t/$d\"; done"
     )
 }
 
@@ -672,11 +670,7 @@ mod tests {
         let m = mount_target_cmd("vg0", ab::ROOT_B, "B");
         assert!(m.contains("mount /dev/vg0/root_b"));
         assert!(m.contains("mount --rbind \"/$d\""));
-        // The gamescope guard hook in the chroot needs the host's flag.
-        assert!(m.contains("mount --bind \"/run/deploytix\" \"$t/run/deploytix\""));
         let r = rsync_root_cmd("B");
-        // The rsync must leave that bind alone.
-        assert!(r.contains("--exclude='/run/*'"));
         assert!(r.contains("--delete"));
         assert!(r.contains("--exclude='/var/*'"));
         assert!(r.contains("/run/deploytix-slot/B/"));

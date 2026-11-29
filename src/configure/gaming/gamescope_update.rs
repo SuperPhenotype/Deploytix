@@ -39,10 +39,11 @@
 //!   --syncdeps`), which cannot write to `/usr`. Missing ones are reported up
 //!   front with the `deploytix update` command that adds them.
 //!
-//! The guard hook still applies inside the update chroot: `deploytix update`
-//! binds the host's `/run/deploytix` into it
-//! ([`crate::immutable::HOST_RUNTIME_BINDS`]), so the flag the utility raises
-//! is visible to the hook running against the new set.
+//! The guard hook still applies inside the update chroot. `artix-chroot`
+//! gives the chroot an empty `/run`, so the utility's go-ahead flag lives in
+//! the shared `/var` (`/var/lib/deploytix/gamescope-update-in-progress`) and
+//! holds the boot id and the utility's PID; the guard honours it only while
+//! that process is running in the same boot.
 
 use crate::config::DeploymentConfig;
 use crate::utils::command::CommandRunner;

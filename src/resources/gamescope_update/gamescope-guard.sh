@@ -3,13 +3,25 @@
 #
 # Lets a gamescope install/upgrade proceed only when it was initiated by
 # deploytix-update-gamescope, which raises the flag file below around its
-# `pacman -U` call.  Anything else — `yay -Syu`, `yay -S gamescope-git`,
+# install step.  Anything else — `yay -Syu`, `yay -S gamescope-git`,
 # a manual `pacman -U` of an AUR-built package — is aborted: those builds
 # use the upstream Valve source and different meson options, and break the
 # Steam gamescope session on Deploytix systems.
+#
+# The flag lives under /var because on an immutable system this hook runs
+# inside the `deploytix update` chroot, which shares the host's /var but gets
+# a fresh /run from artix-chroot.  /var survives a reboot, so the flag holds
+# the boot id and the updater's PID, and counts only while that process is
+# still running in this boot: one left behind by a crash is ignored.
 
-if [[ -e /run/deploytix/gamescope-update-in-progress ]]; then
-    exit 0
+flag=/var/lib/deploytix/gamescope-update-in-progress
+if [[ -r "$flag" ]]; then
+    read -r boot pid _ < "$flag" || true
+    if [[ "$boot" == "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" &&
+          "$pid" =~ ^[0-9]+$ ]] &&
+       tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'deploytix-update-gamescope'; then
+        exit 0
+    fi
 fi
 
 cat >&2 <<'EOF'

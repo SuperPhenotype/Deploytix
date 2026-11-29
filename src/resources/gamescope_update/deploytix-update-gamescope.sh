@@ -62,7 +62,7 @@ set -euo pipefail
 
 PKGNAME="gamescope-git"
 PKGBUILD_SRC="/usr/share/deploytix/gamescope/PKGBUILD"
-GUARD_FLAG="/run/deploytix/gamescope-update-in-progress"
+GUARD_FLAG="/var/lib/deploytix/gamescope-update-in-progress"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/deploytix"
 BUILD_DIR="$CACHE_DIR/gamescope-update"
 LOG="$CACHE_DIR/gamescope-update.log"
@@ -469,21 +469,17 @@ fi
 msg2 "Test passed."
 
 # ── Install — raise the guard flag so the pacman hook lets this through ──────
-# The flag must never outlive this script: if it lingered (e.g. Ctrl-C while
-# pacman is waiting or running), the guard hook would wave through the AUR
-# gamescope installs it exists to block.  The EXIT trap removes it on every
-# exit path (on_exit); the INT/TERM traps convert those signals into an exit
-# so the EXIT trap is guaranteed to run.  (/run is tmpfs, so even an unkillable
-# SIGKILL leaves the flag behind only until reboot.)
-#
-# On an immutable system the guard hook runs inside the chroot that
-# `deploytix update` sets up; deploytix binds the host's /run/deploytix into it
-# (immutable::HOST_RUNTIME_BINDS), so the flag below is visible there and the
-# transaction is let through.
+# The flag holds this boot's id and this script's PID; the guard
+# (gamescope-guard.sh) accepts it only while this process is running in the
+# same boot.  It sits under /var, not /run: on an immutable system the guard
+# runs inside the chroot `deploytix update` sets up, which shares the host's
+# /var but gets its own empty /run from artix-chroot.  The EXIT trap
+# (on_exit) removes it on every exit path, and a flag a SIGKILL leaves behind
+# stops counting the moment this process is gone.
 msg "Installing $(basename "$pkgfile")..."
 sudo mkdir -p "$(dirname "$GUARD_FLAG")"
 GUARD_RAISED=1
-sudo touch "$GUARD_FLAG"
+printf '%s %s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$$" | sudo tee "$GUARD_FLAG" >/dev/null
 rc=0
 if (( IMMUTABLE )); then
     # Builds a new snapshot set (btrfs) or inactive slot (LVM A/B), installs
