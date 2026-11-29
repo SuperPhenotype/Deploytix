@@ -13,37 +13,33 @@
 //!   branch (stopping, with nothing changed, when git cannot merge them on its
 //!   own), builds it with the canonical PKGBUILD (and thus the exact same
 //!   meson options) every time, runs the built gamescope with its own Vulkan
-//!   layer off-screen as a test, installs it, and pushes the merge to the fork.
+//!   layer off-screen as a test, and pushes the merge to the fork. On a
+//!   mutable system it also installs the package; on an immutable one it hands
+//!   over to `deploytix gamescope`.
 //! - The canonical PKGBUILD at `/usr/share/deploytix/gamescope/PKGBUILD`
 //!   (kept in sync with `vendor/gamescope/pkg/PKGBUILD`; only the source URL
 //!   differs — the public https remote, or the updater's merged source cache
 //!   through `DEPLOYTIX_GAMESCOPE_SOURCE`, instead of a local `git+file://`).
-//! - A desktop entry so the update can be launched from the application menu
-//!   (hidden where gamescope is not installed).
 //! - A pacman `PreTransaction` hook that aborts any gamescope
-//!   install/upgrade not initiated by the update utility.
+//!   install/upgrade deploytix did not start.
 //!
 //! This module adds the one piece that is per-system configuration rather than
 //! a file: `IgnorePkg = gamescope-git` in the target's `pacman.conf`, so
 //! `pacman -Syu` / `yay -Syu` never try to replace the package on their own.
 //!
 //! ## Immutable deployments
-//! The update utility detects the read-only root at runtime (either backend's
-//! marker — `/.deploytix-pair` or `/boot/deploytix-slots.conf` — or a
-//! read-only `/usr`) and adapts, so a system migrated to immutable after
-//! install still works:
-//! - it installs the rebuilt package with `deploytix update <pkgfile>`, which
-//!   stages it into a new snapshot set / inactive slot for the next reboot,
-//!   rather than `pacman -U` against the read-only live root;
-//! - it never tries to sync build dependencies (`pacman -S`, `makepkg
-//!   --syncdeps`), which cannot write to `/usr`. Missing ones are reported up
-//!   front with the `deploytix update` command that adds them.
+//! The update is [`crate::immutable::gamescope`], behind `deploytix gamescope`
+//! and *Update gamescope* in the Deploytix Update app: it runs the script as
+//! the desktop user to build (`--build-only`) and push (`--publish`), and
+//! installs the package in between as a transactional update. Build
+//! dependencies are never synced there (`/usr` is read-only); missing ones are
+//! reported up front with the `deploytix update` command that adds them.
 //!
-//! The guard hook still applies inside the update chroot. `artix-chroot`
-//! gives the chroot an empty `/run`, so the utility's go-ahead flag lives in
-//! the shared `/var` (`/var/lib/deploytix/gamescope-update-in-progress`) and
-//! holds the boot id and the utility's PID; the guard honours it only while
-//! that process is running in the same boot.
+//! The guard hook applies inside the update chroot. `artix-chroot` gives the
+//! chroot an empty `/run`, so the go-ahead flag lives in the shared `/var`
+//! ([`crate::immutable::gamescope::GUARD_FLAG`]) and holds the boot id and the
+//! raising process's PID; the guard honours it only while a deploytix process
+//! with that PID is running in the same boot.
 
 use crate::config::DeploymentConfig;
 use crate::utils::command::CommandRunner;
@@ -61,7 +57,6 @@ pub const PACKAGED_PATHS: &[&str] = &[
     "/usr/share/deploytix/gamescope/PKGBUILD",
     "/usr/share/deploytix/gamescope/gamescope-guard.sh",
     "/usr/share/libalpm/hooks/deploytix-gamescope-guard.hook",
-    "/usr/share/applications/deploytix-update-gamescope.desktop",
 ];
 
 /// Keep pacman from replacing the Deploytix gamescope on a system upgrade.

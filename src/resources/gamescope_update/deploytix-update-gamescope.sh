@@ -7,9 +7,10 @@
 # replaces it with the upstream Valve build, compiled with different options,
 # which breaks the Steam gamescope session (Steam fails to launch in game mode).
 #
-# This tool is the only supported way to update gamescope on a Deploytix
-# system: a pacman PreTransaction hook (deploytix-gamescope-guard) aborts any
-# gamescope install/upgrade not initiated by this script.  Each run:
+# This tool, with `deploytix gamescope` on an immutable system, is the only
+# supported way to update gamescope on a Deploytix system: a pacman
+# PreTransaction hook (deploytix-gamescope-guard) aborts any gamescope
+# install/upgrade that neither of them started.  An update:
 #
 #   1. fetches the fork's branch and Valve's master into a source cache;
 #   2. merges Valve's new commits into the fork's branch.  A merge git cannot
@@ -30,33 +31,35 @@
 # ── Immutable installs ──────────────────────────────────────────────────────
 # On an immutable deployment (immutable_root = true, either the btrfs
 # snapshot-set backend or the LVM A/B dm-verity backend) / and /usr are
-# read-only, so pacman cannot install anything into the running system.  This
-# script detects that and adapts:
+# read-only, and the update belongs to deploytix (immutable::gamescope, used by
+# `deploytix gamescope` and the Deploytix Update app).  Run directly there,
+# this script hands over to `sudo deploytix gamescope`, which runs it back as
+# this user in two roles:
 #
-#   * the package is installed with `deploytix update <pkgfile>`, which builds
-#     a new snapshot set / inactive slot and takes effect on the next reboot,
-#     instead of `pacman -U` against the live root;
-#   * build dependencies are never installed on the fly — they cannot be — so
-#     missing ones are reported with the `deploytix update` command that adds
-#     them, rather than failing deep inside makepkg.
+#   --build-only  steps 1–4; names the tested package on a
+#                 "deploytix-gamescope-package: <path>" line.  Build
+#                 dependencies are never installed on the fly — they cannot
+#                 be — so missing ones are reported with the `deploytix
+#                 update` command that adds them;
+#   --publish     step 6, after deploytix has installed the package (step 5)
+#                 into a new snapshot set / inactive slot.
 #
 # git, makepkg and the test only write to the user's cache under $HOME, which
 # is a shared writable subvolume on both backends.
 #
 # Usage:
-#   deploytix-update-gamescope [--check] [--force] [--pause]
+#   deploytix-update-gamescope [--check] [--force]
 #
 #   --check   Only report whether an update is available (exit 0 = update
 #             available, exit 10 = already up to date); merge, build and
 #             install nothing.
 #   --force   Rebuild and reinstall even if already at the latest commit.
-#   --pause   Wait for Enter before exiting, so the result stays readable in
-#             a terminal window that closes on exit (the menu entry uses it).
 #
 # Every run except --check writes its output to
 # ~/.cache/deploytix/gamescope-update.log as well.
 #
-# Exit status 3 means Valve's changes conflict with the fork's patches.
+# Exit status 3 means Valve's changes conflict with the fork's patches; with
+# --build-only, 10 means the installed build is already the latest.
 
 set -euo pipefail
 
@@ -72,7 +75,7 @@ BRANCH="gamescope-ba"
 UPSTREAM="https://github.com/ValveSoftware/gamescope.git"
 UPSTREAM_BRANCH="master"
 
-# A credential prompt would hang a run started from the application menu;
+# A credential prompt would hang a run started from the Deploytix Update app;
 # fail the network step instead and report it.
 export GIT_TERMINAL_PROMPT=0
 
@@ -89,7 +92,7 @@ err()  { printf '\033[1;31m==> ERROR:\033[0m %s\n' "$*" >&2; }
 
 usage() {
     cat <<'EOF'
-Usage: deploytix-update-gamescope [--check] [--force] [--pause]
+Usage: deploytix-update-gamescope [--check] [--force]
 
 Merges Valve's latest gamescope changes into the Deploytix fork, builds it
 with the exact meson options used at install time, tests the build, installs
@@ -98,26 +101,28 @@ before anything is built or installed.
 Do NOT update gamescope through the AUR — that build breaks the Steam
 gamescope session.
 
-On an immutable installation the rebuilt package is installed with
-`deploytix update`, so it becomes active on the next reboot.
+On an immutable installation this runs `sudo deploytix gamescope` (also in
+the Deploytix Update app), which installs the package into a new snapshot set:
+it becomes active on the next reboot.
 
 Options:
   --check   Only report whether an update is available (exit 0 = update
             available, exit 10 = already up to date); change nothing.
   --force   Rebuild and reinstall even if already at the latest commit.
-  --pause   Wait for Enter before exiting.
   --help    Show this help.
 EOF
 }
 
 CHECK_ONLY=0
 FORCE=0
-PAUSE=0
+BUILD_ONLY=0
+PUBLISH_ONLY=0
 for arg in "$@"; do
     case "$arg" in
         --check) CHECK_ONLY=1 ;;
         --force) FORCE=1 ;;
-        --pause) PAUSE=1 ;;
+        --build-only) BUILD_ONLY=1 ;;
+        --publish) PUBLISH_ONLY=1 ;;
         -h|--help) usage; exit 0 ;;
         *) err "unknown option: $arg"; usage >&2; exit 2 ;;
     esac
@@ -125,8 +130,7 @@ done
 
 # ── Exit handling ───────────────────────────────────────────────────────────
 # One handler for every exit path: it drops the guard flag if it is raised
-# (see the install step), states how the run ended, and with --pause waits
-# for Enter so a terminal opened from the menu doesn't close on the result.
+# (see the install step) and states how the run ended.
 GUARD_RAISED=0
 on_exit() {
     local rc=$?
@@ -136,16 +140,12 @@ on_exit() {
     fi
     if (( ! CHECK_ONLY )); then
         echo
-        if (( rc == 0 )); then
+        if (( rc == 0 || (BUILD_ONLY && rc == 10) )); then
             msg "Finished."
         else
             err "The gamescope update did not complete (exit $rc). The installed gamescope is unchanged."
         fi
         msg2 "Log: $LOG"
-    fi
-    if (( PAUSE )); then
-        printf '\nPress Enter to close this window.'
-        { read -r _ < /dev/tty; } 2>/dev/null || true
     fi
     exit "$rc"
 }
@@ -203,6 +203,15 @@ if [[ $EUID -eq 0 ]]; then
     err "run as a regular user — makepkg refuses to run as root."
     err "sudo is invoked internally for dependency sync and package install."
     exit 1
+fi
+
+# On an immutable system the update is deploytix's: it runs this script back
+# as this user for the build and the push, and installs in between.
+if (( IMMUTABLE && ! BUILD_ONLY && ! PUBLISH_ONLY && ! CHECK_ONLY )); then
+    msg "Handing over to deploytix gamescope (installs into a new snapshot set)..."
+    handoff=(sudo deploytix gamescope)
+    (( FORCE )) && handoff+=(--force)
+    exec "${handoff[@]}"
 fi
 
 if [[ ! -r "$PKGBUILD_SRC" ]]; then
@@ -312,6 +321,17 @@ publish_merge() {
     fi
 }
 
+if (( PUBLISH_ONLY )); then
+    if [[ ! -d "$SRC_DIR/.git" ]]; then
+        msg2 "No source cache; nothing to push."
+        exit 0
+    fi
+    "${SRC_GIT[@]}" fetch --quiet origin "+refs/heads/$BRANCH:$ORIGIN_REF" ||
+        warn "could not fetch $REMOTE; trying the push anyway."
+    publish_merge
+    exit 0
+fi
+
 installed_ver="$(pacman -Q "$PKGNAME" 2>/dev/null | awk '{print $2}' || true)"
 if [[ -n "$installed_ver" ]]; then
     msg2 "Installed: $PKGNAME $installed_ver"
@@ -359,16 +379,10 @@ if (( up_to_date )) && ! (( FORCE )); then
     msg "gamescope is already built from the latest commit ($head_short); nothing to do."
     msg2 "Use --force to rebuild anyway."
     publish_merge
+    if (( BUILD_ONLY )); then
+        exit 10
+    fi
     exit 0
-fi
-
-# Checked after --check (a read-only query needs none of this) but before the
-# build, so a misconfigured system fails in a second rather than after a
-# full gamescope compile.
-if (( IMMUTABLE )) && ! command -v deploytix >/dev/null; then
-    err "immutable system detected but the 'deploytix' binary is not on PATH."
-    err "it is required to install packages transactionally; cannot continue."
-    exit 1
 fi
 
 # The pre-install test runs a Vulkan client under the new gamescope.
@@ -468,35 +482,28 @@ if ! smoke_test; then
 fi
 msg2 "Test passed."
 
-# ── Install — raise the guard flag so the pacman hook lets this through ──────
-# The flag holds this boot's id and this script's PID; the guard
-# (gamescope-guard.sh) accepts it only while this process is running in the
-# same boot.  It sits under /var, not /run: on an immutable system the guard
-# runs inside the chroot `deploytix update` sets up, which shares the host's
-# /var but gets its own empty /run from artix-chroot.  The EXIT trap
-# (on_exit) removes it on every exit path, and a flag a SIGKILL leaves behind
-# stops counting the moment this process is gone.
+# deploytix installs it (immutable::gamescope) and runs --publish afterwards.
+if (( BUILD_ONLY )); then
+    echo "deploytix-gamescope-package: $pkgfile"
+    exit 0
+fi
+
+# ── Install (mutable systems; deploytix installs on immutable ones) ──────────
+# Raise the guard flag so the pacman hook lets this through.  It holds this
+# boot's id and this script's PID; the guard (gamescope-guard.sh) accepts it
+# only while this process is running in the same boot, so a flag a SIGKILL
+# leaves behind stops counting the moment this process is gone.  The EXIT trap
+# (on_exit) removes it on every other exit path.
 msg "Installing $(basename "$pkgfile")..."
 sudo mkdir -p "$(dirname "$GUARD_FLAG")"
 GUARD_RAISED=1
 printf '%s %s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$$" | sudo tee "$GUARD_FLAG" >/dev/null
 rc=0
-if (( IMMUTABLE )); then
-    # Builds a new snapshot set (btrfs) or inactive slot (LVM A/B), installs
-    # into it with `pacman -U`, and repoints the boot pointer.  The running
-    # system is untouched; a failure discards the half-built set.
-    sudo deploytix update "$pkgfile" || rc=$?
-else
-    sudo pacman -U --noconfirm "$pkgfile" || rc=$?
-fi
+sudo pacman -U --noconfirm "$pkgfile" || rc=$?
 sudo rm -f "$GUARD_FLAG"
 GUARD_RAISED=0
 if (( rc != 0 )); then
-    if (( IMMUTABLE )); then
-        err "deploytix update failed (exit $rc); the running system is unchanged."
-    else
-        err "pacman -U failed (exit $rc); the previous gamescope remains installed."
-    fi
+    err "pacman -U failed (exit $rc); the previous gamescope remains installed."
     exit "$rc"
 fi
 
@@ -506,10 +513,5 @@ publish_merge
 # deleted cwd and bash warns about getcwd.
 cd /
 rm -rf "$BUILD_DIR"
-if (( IMMUTABLE )); then
-    msg "gamescope update staged successfully."
-    msg2 "Reboot to activate it (roll back with \`deploytix rollback\` if needed)."
-else
-    msg "gamescope updated successfully: $(pacman -Q "$PKGNAME")"
-    msg2 "Restart the gamescope session (or reboot) to pick up the new build."
-fi
+msg "gamescope updated successfully: $(pacman -Q "$PKGNAME")"
+msg2 "Restart the gamescope session (or reboot) to pick up the new build."

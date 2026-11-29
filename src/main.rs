@@ -283,6 +283,23 @@ enum Commands {
         aur: bool,
     },
 
+    /// Update gamescope (immutable root): merge Valve's latest changes into
+    /// the Deploytix fork, build and test it as the desktop user, and install
+    /// it into a new snapshot set, active on reboot.
+    Gamescope {
+        /// Rebuild and reinstall even if already built from the latest commit.
+        #[arg(long)]
+        force: bool,
+
+        /// Number of previous snapshot sets to keep when pruning.
+        #[arg(long, default_value_t = 3)]
+        keep: usize,
+
+        /// Reboot automatically once the update is staged.
+        #[arg(long)]
+        reboot: bool,
+    },
+
     /// Build and install AUR packages (immutable root): compile them into a
     /// new snapshot set and activate it on reboot.
     Aur {
@@ -443,6 +460,13 @@ fn main() -> Result<()> {
             aur,
         }) => {
             cmd_update(packages, keep, reboot, aur, cli.dry_run)?;
+        }
+        Some(Commands::Gamescope {
+            force,
+            keep,
+            reboot,
+        }) => {
+            cmd_gamescope(force, keep, reboot, cli.dry_run)?;
         }
         Some(Commands::Aur {
             packages,
@@ -628,6 +652,47 @@ fn cmd_aur(packages: Vec<String>, keep: usize, reboot: bool, dry_run: bool) -> R
         },
     )?;
     println!("Staged. Reboot to activate.");
+    Ok(())
+}
+
+/// `deploytix gamescope` — see `immutable::gamescope`.
+fn cmd_gamescope(force: bool, keep: usize, reboot: bool, dry_run: bool) -> Result<()> {
+    use deploytix::aur::capability;
+    use deploytix::immutable::gamescope::{self, GamescopeOptions};
+    use deploytix::immutable::update::UpdateOptions;
+    use deploytix::utils::command::CommandRunner;
+    use deploytix::utils::console::{ConsoleHandle, Terminal};
+    use std::sync::{Arc, Mutex};
+
+    if !dry_run && !nix::unistd::geteuid().is_root() {
+        return Err(DeploytixError::NotRoot);
+    }
+    let user = capability::live_build_user().ok_or_else(|| {
+        DeploytixError::ConfigError(
+            "No unprivileged user account found to build gamescope as; makepkg refuses \
+             to run as root."
+                .to_string(),
+        )
+    })?;
+    println!("gamescope update");
+    println!("  build user: {} ({})", user.name, user.source.label());
+
+    let console: ConsoleHandle = Arc::new(Mutex::new(Terminal::for_stdin()));
+    let cmd = CommandRunner::new(dry_run).with_console(console);
+    let _awake = (!dry_run).then(|| deploytix::utils::idle::keep_awake("Updating gamescope"));
+    let outcome = gamescope::run(
+        &cmd,
+        &user,
+        &GamescopeOptions {
+            update: UpdateOptions {
+                keep_sets: keep,
+                reboot,
+                aur: false,
+            },
+            force,
+        },
+    )?;
+    println!("{}", outcome.summary());
     Ok(())
 }
 

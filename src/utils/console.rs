@@ -438,7 +438,7 @@ fn send(stdin: &mut Option<ChildStdin>, reply: &str) {
 ///
 /// Everything else — the warnings, the package list, the size totals — is in
 /// the console and the history record, and would bury the reason here.
-fn failure_summary(transcript: &str) -> String {
+pub(crate) fn failure_summary(transcript: &str) -> String {
     let lines: Vec<&str> = transcript.lines().collect();
     let Some(first_error) = lines.iter().position(|l| l.starts_with("error:")) else {
         return tail(transcript, 40);

@@ -115,19 +115,24 @@ writable (unlike `/` and `/usr`), survives a reboot (unlike the boot-wiped
 rbind-mounted into every snapshot set's chroot, so `file:///var/lib/deploytix-repo`
 resolves inside a `deploytix update` transaction as well as on the host.
 
-**Gamescope updater** (`src/resources/gamescope_update/`, `configure::gamescope_update`):
-`deploytix-update-gamescope` keeps a source cache (`~/.cache/deploytix/gamescope-src`),
-merges ValveSoftware/gamescope `master` into the fork's `gamescope-ba`, builds it with
-the canonical PKGBUILD (`DEPLOYTIX_GAMESCOPE_SOURCE` points it at the cache), tests the
-package headless with its own WSI layer (`vkcube` under its gamescope), installs, then
-pushes the merge. A conflicting merge exits 3 and changes nothing. Its files ship in
-`deploytix-git`; older installs wrote them unowned, so `pacman_cmds` passes `--overwrite`
-for exactly `PACKAGED_PATHS`. The guard hook runs inside the update chroot, where
-`artix-chroot` mounts an empty `/run`, so the go-ahead flag is
-`/var/lib/deploytix/gamescope-update-in-progress` (boot id + updater PID; honoured
-only while that process runs in the same boot). The menu entry passes `--pause`; each run logs to
-`~/.cache/deploytix/gamescope-update.log`. Keep the canonical PKGBUILD's meson options
-in sync with `vendor/gamescope/pkg/PKGBUILD`.
+**Gamescope updater** (`immutable::gamescope`, `src/resources/gamescope_update/`,
+`configure::gamescope_update`): `deploytix gamescope` and the Update tab's *Update gamescope*
+call `immutable::gamescope::run`, which runs `deploytix-update-gamescope --build-only` as the
+desktop user (`capability::live_build_user`, through `runuser` with the user's
+`XDG_RUNTIME_DIR` and session bus, streamed via `CommandRunner::run_streaming`), installs the
+package it names through `backend::active().update` with the guard flag raised, then runs
+`--publish` as the user. The script owns fetching, merging ValveSoftware/gamescope `master` into
+the fork's `gamescope-ba` (source cache `~/.cache/deploytix/gamescope-src`), building with the
+canonical PKGBUILD (`DEPLOYTIX_GAMESCOPE_SOURCE` points it at the cache), testing the package
+headless with its own WSI layer, and pushing; exit 3 = merge conflict, 10 = up to date. Run
+directly on an immutable system it execs `sudo deploytix gamescope`; on a mutable one it also
+installs. Its files ship in `deploytix-git`; older installs wrote them unowned, so `pacman_cmds`
+passes `--overwrite` for exactly `PACKAGED_PATHS`. The guard hook runs inside the update chroot,
+where `artix-chroot` mounts an empty `/run`, so the go-ahead flag is
+`/var/lib/deploytix/gamescope-update-in-progress` (boot id + PID of a deploytix process;
+honoured only while it runs in the same boot). Each script run logs to
+`~/.cache/deploytix/gamescope-update.log`. Keep the canonical PKGBUILD's meson options in sync
+with `vendor/gamescope/pkg/PKGBUILD`.
 
 **Install pipeline as data**: `Installer::pipeline()` returns the ordered
 `Vec<Step>` this config calls for; `run_phases()` loops over it and derives
@@ -172,6 +177,7 @@ deploytix generate-config [-o file]          # Generate sample config
 deploytix cleanup [--device] [--wipe]        # Unmount and optionally wipe
 deploytix update [pkgs...] [--keep N] [--reboot] [--aur]  # Transactional update (immutable root); --aur also rebuilds outdated AUR packages
 deploytix rollback [id|@] [--list] [--reboot]      # Roll back to a snapshot set
+deploytix gamescope [--force] [--keep N] [--reboot]   # Merge Valve's gamescope into the fork, build, test, stage it (immutable root)
 ```
 
 Global flags: `-v`/`--verbose` (debug logging), `-n`/`--dry-run` (preview only)

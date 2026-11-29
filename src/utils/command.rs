@@ -396,6 +396,50 @@ impl CommandRunner {
         }
     }
 
+    /// Run a host command with its output streamed to the attached console
+    /// ([`Unattended`] when none is), for a long command whose progress the
+    /// user should see as it happens, such as a build.
+    ///
+    /// Unlike [`Self::run_pacman_in_chroot`] the exit status is returned, not
+    /// turned into an error: callers that give exit codes meanings read them.
+    /// `label` names the command in the recorder and in dry-run output.
+    pub fn run_streaming(&self, command: Command, label: &str) -> Result<Option<ConsoleRun>> {
+        if crate::utils::signal::is_interrupted() {
+            return Err(DeploytixError::Interrupted);
+        }
+        if self.dry_run {
+            println!("  [dry-run] {label}");
+            return Ok(None);
+        }
+        let start = Instant::now();
+        let run = match &self.console {
+            Some(handle) => {
+                let mut console = handle.lock().unwrap_or_else(|p| p.into_inner());
+                console::drive(command, &mut *console)
+            }
+            None => console::drive(command, &mut Unattended),
+        };
+        match run {
+            Ok(run) => {
+                if let Some(ref tx) = self.recorder {
+                    let _ = tx.send(OperationRecord {
+                        command: label.to_string(),
+                        stdout: run.transcript.clone(),
+                        stderr: String::new(),
+                        exit_code: run.status.code().unwrap_or(-1),
+                        duration: start.elapsed(),
+                        success: run.status.success() && !run.cancelled,
+                    });
+                }
+                Ok(Some(run))
+            }
+            Err(e) => {
+                self.record_err(label, &e, start.elapsed());
+                Err(e)
+            }
+        }
+    }
+
     /// Run a command regardless of interrupt state.
     /// Used for cleanup operations that must execute even after a signal.
     pub fn force_run(&self, program: &str, args: &[&str]) -> Result<Option<Output>> {

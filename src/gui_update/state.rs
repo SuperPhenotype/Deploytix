@@ -9,6 +9,7 @@ use crate::aur::install::{run_aur_install, AurInstallOptions};
 use crate::aur::rpc::{AurRpc, CurlGet, SearchBy};
 use crate::aur::search::{rank, RankedHit};
 use crate::aur::upgrade::{self, UpgradePlan};
+use crate::immutable::gamescope::{self, GamescopeOptions};
 use crate::immutable::remove::{self, RemovalPlan, RemoveOptions, RemoveRefusal};
 use crate::immutable::update::{run_update, UpdateOptions};
 use crate::immutable::{boot, detect_devices, history, lvm_ab, rollback, snapshot};
@@ -1046,6 +1047,63 @@ impl AppState {
                 Err(e) => {
                     let _ = tx.send(Msg::Error(format!(
                         "{e}\n\nThe running system is unchanged."
+                    )));
+                }
+            }
+        });
+    }
+
+    /// Why the gamescope update cannot start, if it cannot: it builds as the
+    /// desktop user, the same account an AUR build would use.
+    pub fn gamescope_refusal(&self) -> Option<String> {
+        match &self.capability {
+            None => Some("System state has not been read yet.".to_string()),
+            Some(cap) if cap.build_user.is_none() => {
+                Some("No unprivileged user account found to build gamescope as.".to_string())
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// Merge, build, test and stage gamescope in the background: the same
+    /// operation as `deploytix gamescope` ([`gamescope::run`]).
+    pub fn start_gamescope_update(&mut self) {
+        let Some(user) = self.capability.as_ref().and_then(|c| c.build_user.clone()) else {
+            self.error = self.gamescope_refusal();
+            return;
+        };
+        let tx = self.begin("Updating gamescope...");
+        self.logs.clear();
+        self.console.clear();
+        self.question = None;
+        self.phase = None;
+        self.download = Download::default();
+        self.preview = None;
+        self.tab = Tab::Progress;
+
+        let opts = GamescopeOptions {
+            update: UpdateOptions {
+                keep_sets: self.keep_sets,
+                reboot: self.reboot_after,
+                aur: false,
+            },
+            force: false,
+        };
+
+        thread::spawn(move || {
+            let console: ConsoleHandle = Arc::new(Mutex::new(GuiConsole::new(tx.clone())));
+            let cmd = command_runner_logging_to(&tx).with_console(console);
+            let _ = tx.send(Msg::Status(format!(
+                "Merging and building gamescope as {} — this takes several minutes.",
+                user.name
+            )));
+            match gamescope::run(&cmd, &user, &opts) {
+                Ok(outcome) => {
+                    let _ = tx.send(Msg::Finished(outcome.summary()));
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::Error(format!(
+                        "{e}\n\nThe installed gamescope is unchanged."
                     )));
                 }
             }

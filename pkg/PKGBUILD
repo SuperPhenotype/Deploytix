@@ -60,15 +60,13 @@ package_deploytix-git() {
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 
-    # The gamescope updater (configure::gamescope_update): shipped here so a
-    # deploytix update also updates it. The desktop entry hides itself where
-    # gamescope is not installed (TryExec).
+    # The gamescope updater (configure::gamescope_update, immutable::gamescope):
+    # shipped here so a deploytix update also updates it.
     local gs=src/resources/gamescope_update
     install -Dm755 "$gs/deploytix-update-gamescope.sh" "$pkgdir/usr/bin/deploytix-update-gamescope"
     install -Dm644 "$gs/PKGBUILD" "$pkgdir/usr/share/deploytix/gamescope/PKGBUILD"
     install -Dm755 "$gs/gamescope-guard.sh" "$pkgdir/usr/share/deploytix/gamescope/gamescope-guard.sh"
     install -Dm644 "$gs/deploytix-gamescope-guard.hook" "$pkgdir/usr/share/libalpm/hooks/deploytix-gamescope-guard.hook"
-    install -Dm644 "$gs/deploytix-update-gamescope.desktop" "$pkgdir/usr/share/applications/deploytix-update-gamescope.desktop"
 }
 
 package_deploytix-gui-git() {

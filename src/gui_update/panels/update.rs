@@ -21,7 +21,11 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
     let busy = state.busy;
     ui.add_enabled_ui(!busy, |ui| {
         ui::panes(ui, &[1.0, 1.3, 1.3], |i, ui| match i {
-            0 => ui::scrolling(ui, "update-upgrade", |ui| upgrade_card(ui, state)),
+            0 => ui::scrolling(ui, "update-upgrade", |ui| {
+                upgrade_card(ui, state);
+                ui.add_space(style::GAP);
+                gamescope_card(ui, state);
+            }),
             1 => ui::scrolling(ui, "update-install", |ui| install_card(ui, state)),
             _ => ui::scrolling(ui, "update-remove", |ui| {
                 remove_card(
@@ -65,6 +69,48 @@ fn upgrade_card(ui: &mut Ui, state: &mut AppState) {
             ui,
             "To rebuild AUR packages in the same snapshot, upgrade from the AUR tab instead.",
         );
+    });
+}
+
+fn gamescope_card(ui: &mut Ui, state: &mut AppState) {
+    ui::card(ui, "Gamescope", |ui| {
+        ui.label(
+            RichText::new("Update gamescope")
+                .font(style::medium(15.0))
+                .color(style::TEXT),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            "Merges Valve's latest gamescope changes into the Deploytix fork, builds and \
+             tests it, and installs it into a new snapshot. It takes effect when you reboot \
+             into it. If Valve's changes conflict with the fork's patches, nothing is \
+             installed.",
+        );
+        ui.add_space(12.0);
+        let refusal = state.gamescope_refusal();
+        if ui::primary(ui, refusal.is_none(), "Update gamescope").clicked() {
+            state.start_gamescope_update();
+        }
+        ui.add_space(8.0);
+        match refusal {
+            Some(reason) => ui::note(ui, reason),
+            None => {
+                if let Some(user) = state
+                    .capability
+                    .as_ref()
+                    .and_then(|c| c.build_user.as_ref())
+                {
+                    ui::note(
+                        ui,
+                        format!(
+                            "Built as {} ({}), whose git credentials push the merge to the fork.",
+                            user.name,
+                            user.source.label()
+                        ),
+                    );
+                }
+            }
+        }
     });
 }
 

@@ -32,6 +32,7 @@
 pub mod backend;
 pub mod boot;
 pub mod etc;
+pub mod gamescope;
 pub mod history;
 pub mod lockdown;
 pub mod lvm_ab;

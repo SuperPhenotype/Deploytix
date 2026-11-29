@@ -270,6 +270,26 @@ pub fn probe(cmd: &CommandRunner, root: &str) -> AurCapability {
     }
 }
 
+/// The live system's build user: [`resolve_build_user`] over this process's
+/// environment and `/etc/passwd`.
+pub fn live_build_user() -> Option<BuildUser> {
+    resolve_build_user(&|k| std::env::var(k).ok(), &read_passwd(""))
+}
+
+/// `user`'s home directory from the live system's `/etc/passwd`.
+pub fn home_of(user: &BuildUser) -> Option<String> {
+    home_in(&read_passwd(""), user.uid)
+}
+
+/// The home directory of `uid` in `/etc/passwd` content.
+fn home_in(passwd: &str, uid: u32) -> Option<String> {
+    passwd.lines().find_map(|line| {
+        let f: Vec<&str> = line.split(':').collect();
+        (f.len() >= 7 && f[2].parse::<u32>().ok() == Some(uid) && !f[5].is_empty())
+            .then(|| f[5].to_string())
+    })
+}
+
 /// Read `/etc/passwd` from `root`, or empty on failure.
 ///
 /// An unreadable passwd file yields no build user and therefore a blocker,
@@ -497,5 +517,15 @@ bin:x:1:1::/:/usr/bin/nologin
             sh.contains("||"),
             "the three checks must be alternatives: {sh}"
         );
+    }
+
+    #[test]
+    fn a_build_users_home_comes_from_passwd() {
+        assert_eq!(
+            home_in(PASSWD, 1000).as_deref(),
+            Some("/home/superphenotype")
+        );
+        assert_eq!(home_in(PASSWD, 1001).as_deref(), Some("/home/guest"));
+        assert_eq!(home_in(PASSWD, 4242), None);
     }
 }
