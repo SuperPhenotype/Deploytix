@@ -2,8 +2,9 @@
 Type=Application
 Name=Update Gamescope
 GenericName=Gamescope Updater
-Comment=Rebuild and update gamescope (Bazzite fork) with the exact Deploytix build configuration
+Comment=Merge Valve's latest gamescope changes into the Deploytix fork, then build, test and install it
 Exec=deploytix-update-gamescope
+TryExec=gamescope
 Icon=system-software-update
 Terminal=true
 Categories=System;Settings;PackageManager;

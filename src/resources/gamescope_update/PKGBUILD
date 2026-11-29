@@ -71,7 +71,10 @@ makedepends=(
     'glm'
 )
 
-source=("gamescope::git+https://github.com/SuperPhenotype/gamescope.git#branch=gamescope-ba")
+# deploytix-update-gamescope points DEPLOYTIX_GAMESCOPE_SOURCE at its source
+# cache, where Valve's latest changes are merged into the fork's branch before
+# building; otherwise the fork on GitHub is built as it is.
+source=("gamescope::git+${DEPLOYTIX_GAMESCOPE_SOURCE:-https://github.com/SuperPhenotype/gamescope.git}#branch=gamescope-ba")
 sha256sums=('SKIP')
 
 pkgver() {
@@ -89,6 +92,9 @@ build() {
     meson setup build \
         --prefix=/usr \
         --buildtype=release \
+        --force-fallback-for=libliftoff,vkroots,libdisplay-info \
+        -Denable_tests=false \
+        -Dlibdisplay-info:default_library=static \
         -Dpipewire=enabled \
         -Drt_cap=enabled \
         -Ddrm_backend=enabled \

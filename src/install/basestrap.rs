@@ -1591,8 +1591,11 @@ mod tests {
                 .map(str::trim)
                 .find(|l| l.starts_with("source="))
                 .unwrap_or_else(|| panic!("{repo}: embedded PKGBUILD has no source= line"));
+            // A source a variable can redirect (the gamescope updater points
+            // its build at a merged cache) must still default to a remote URL.
             assert!(
-                source_line.contains("git+http"),
+                source_line.contains("git+http")
+                    || source_line.contains("git+${") && source_line.contains(":-http"),
                 "{repo}: source= must be a remote git URL so makepkg can fetch it \
                  with no repo checkout present, got: {source_line}"
             );

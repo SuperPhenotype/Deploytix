@@ -1,29 +1,37 @@
-//! Gamescope update utility deployment
+//! Gamescope update utility
 //!
-//! `gamescope-git` on deployed systems is the Bazzite-maintained fork built
-//! with a specific set of meson options (installed during basestrap from the
-//! custom \[deploytix\] repository).  Updating it through the AUR replaces it
-//! with the upstream Valve build, compiled with different options, which
-//! breaks the Steam gamescope session.
+//! `gamescope-git` on deployed systems is the Deploytix fork (Bazzite's
+//! handheld patches on Valve's gamescope) built with a specific set of meson
+//! options (installed during basestrap from the custom \[deploytix\]
+//! repository).  Updating it through the AUR replaces it with the upstream
+//! Valve build, compiled with different options, which breaks the Steam
+//! gamescope session.
 //!
-//! This module deploys the canonical update path to the target:
-//! - `deploytix-update-gamescope` — rebuilds gamescope from the same
-//!   fork/branch with the exact same PKGBUILD (and thus the exact same meson
-//!   options) every time, then installs it via `pacman -U`.
+//! The update path ships in the `deploytix-git` package (`pkg/PKGBUILD`), so a
+//! `deploytix update` also updates it — see [`PACKAGED_PATHS`]:
+//! - `deploytix-update-gamescope` — merges Valve's new commits into the fork's
+//!   branch (stopping, with nothing changed, when git cannot merge them on its
+//!   own), builds it with the canonical PKGBUILD (and thus the exact same
+//!   meson options) every time, runs the built gamescope with its own Vulkan
+//!   layer off-screen as a test, installs it, and pushes the merge to the fork.
 //! - The canonical PKGBUILD at `/usr/share/deploytix/gamescope/PKGBUILD`
 //!   (kept in sync with `vendor/gamescope/pkg/PKGBUILD`; only the source URL
-//!   differs — the public https remote instead of a local `git+file://`).
-//! - A desktop entry so the update can be launched from the application menu.
+//!   differs — the public https remote, or the updater's merged source cache
+//!   through `DEPLOYTIX_GAMESCOPE_SOURCE`, instead of a local `git+file://`).
+//! - A desktop entry so the update can be launched from the application menu
+//!   (hidden where gamescope is not installed).
 //! - A pacman `PreTransaction` hook that aborts any gamescope
 //!   install/upgrade not initiated by the update utility.
-//! - `IgnorePkg = gamescope-git` in the target's `pacman.conf` so `pacman
-//!   -Syu` / `yay -Syu` never try to replace the package on their own.
+//!
+//! This module adds the one piece that is per-system configuration rather than
+//! a file: `IgnorePkg = gamescope-git` in the target's `pacman.conf`, so
+//! `pacman -Syu` / `yay -Syu` never try to replace the package on their own.
 //!
 //! ## Immutable deployments
-//! The same files are deployed regardless of `immutable_root`; the update
-//! utility detects the read-only root at runtime (either backend's marker —
-//! `/.deploytix-pair` or `/boot/deploytix-slots.conf` — or a read-only `/usr`)
-//! and adapts, so a system migrated to immutable after install still works:
+//! The update utility detects the read-only root at runtime (either backend's
+//! marker — `/.deploytix-pair` or `/boot/deploytix-slots.conf` — or a
+//! read-only `/usr`) and adapts, so a system migrated to immutable after
+//! install still works:
 //! - it installs the rebuilt package with `deploytix update <pkgfile>`, which
 //!   stages it into a new snapshot set / inactive slot for the next reboot,
 //!   rather than `pacman -U` against the read-only live root;
@@ -38,57 +46,23 @@
 use crate::config::DeploymentConfig;
 use crate::utils::command::CommandRunner;
 use crate::utils::error::Result;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use tracing::info;
 
-// Embedded resources (compiled into the binary)
-const UPDATE_SCRIPT: &str =
-    include_str!("../../resources/gamescope_update/deploytix-update-gamescope.sh");
-const CANONICAL_PKGBUILD: &str = include_str!("../../resources/gamescope_update/PKGBUILD");
-const DESKTOP_ENTRY: &str =
-    include_str!("../../resources/gamescope_update/deploytix-update-gamescope.desktop");
-const GUARD_HOOK: &str =
-    include_str!("../../resources/gamescope_update/deploytix-gamescope-guard.hook");
-const GUARD_SCRIPT: &str = include_str!("../../resources/gamescope_update/gamescope-guard.sh");
-
-/// File to deploy with its destination path (relative to install root) and permissions
-struct DeployFile {
-    dest: &'static str,
-    content: &'static str,
-    mode: u32,
-}
-
-const DEPLOY_FILES: &[DeployFile] = &[
-    DeployFile {
-        dest: "usr/bin/deploytix-update-gamescope",
-        content: UPDATE_SCRIPT,
-        mode: 0o755,
-    },
-    DeployFile {
-        dest: "usr/share/deploytix/gamescope/PKGBUILD",
-        content: CANONICAL_PKGBUILD,
-        mode: 0o644,
-    },
-    DeployFile {
-        dest: "usr/share/deploytix/gamescope/gamescope-guard.sh",
-        content: GUARD_SCRIPT,
-        mode: 0o755,
-    },
-    DeployFile {
-        dest: "usr/share/libalpm/hooks/deploytix-gamescope-guard.hook",
-        content: GUARD_HOOK,
-        mode: 0o644,
-    },
-    DeployFile {
-        dest: "usr/share/applications/deploytix-update-gamescope.desktop",
-        content: DESKTOP_ENTRY,
-        mode: 0o644,
-    },
+/// The updater's files, as `deploytix-git` installs them.
+///
+/// Installs made before the package shipped them wrote these paths directly,
+/// so no package owns them there and the first `deploytix-git` that does would
+/// stop at pacman's "exists in filesystem" check. `deploytix update` therefore
+/// lets pacman overwrite exactly these paths (see `immutable::update::pacman_cmds`).
+pub const PACKAGED_PATHS: &[&str] = &[
+    "/usr/bin/deploytix-update-gamescope",
+    "/usr/share/deploytix/gamescope/PKGBUILD",
+    "/usr/share/deploytix/gamescope/gamescope-guard.sh",
+    "/usr/share/libalpm/hooks/deploytix-gamescope-guard.hook",
+    "/usr/share/applications/deploytix-update-gamescope.desktop",
 ];
 
-/// Deploy the gamescope update utility, canonical PKGBUILD, desktop entry,
-/// and update guard to the target system.
+/// Keep pacman from replacing the Deploytix gamescope on a system upgrade.
 ///
 /// Only meaningful on gaming deployments — `gamescope-git` is installed
 /// during basestrap when `install_gaming` is enabled.
@@ -101,30 +75,9 @@ pub fn setup_gamescope_update(
         return Ok(());
     }
 
-    info!("Deploying gamescope update utility to {}", install_root);
-
     if cmd.is_dry_run() {
-        for file in DEPLOY_FILES {
-            println!(
-                "  [dry-run] Would install /{} (mode {:o})",
-                file.dest, file.mode
-            );
-        }
         println!("  [dry-run] Would add 'IgnorePkg = gamescope-git' to /etc/pacman.conf");
         return Ok(());
-    }
-
-    for file in DEPLOY_FILES {
-        let full_path = format!("{}/{}", install_root, file.dest);
-
-        if let Some(parent) = std::path::Path::new(&full_path).parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        fs::write(&full_path, file.content)?;
-        fs::set_permissions(&full_path, fs::Permissions::from_mode(file.mode))?;
-
-        info!("  Installed {} (mode {:o})", file.dest, file.mode);
     }
 
     // Keep pacman/yay from ever replacing the custom build on -Syu.  The
@@ -136,7 +89,23 @@ pub fn setup_gamescope_update(
          sed -i '/^\\[options\\]/a IgnorePkg = gamescope-git' /etc/pacman.conf",
     )?;
     info!("  Added IgnorePkg = gamescope-git to pacman.conf");
-
-    info!("Gamescope update utility deployed successfully");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every path the overwrite list names is one `pkg/PKGBUILD` installs, so
+    /// the list cannot let pacman overwrite anything the package doesn't own.
+    #[test]
+    fn packaged_paths_are_the_ones_the_package_installs() {
+        let pkgbuild = include_str!("../../../pkg/PKGBUILD");
+        for path in PACKAGED_PATHS {
+            assert!(
+                pkgbuild.contains(&format!("\"$pkgdir{path}\"")),
+                "{path} is not installed by pkg/PKGBUILD"
+            );
+        }
+    }
 }

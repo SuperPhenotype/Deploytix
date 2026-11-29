@@ -1,17 +1,31 @@
 #!/usr/bin/env bash
-# deploytix-update-gamescope — rebuild and update the Deploytix gamescope
+# deploytix-update-gamescope — update the Deploytix gamescope
 #
-# gamescope on Deploytix systems is the Bazzite-maintained fork built with
-# a specific set of meson options (see /usr/share/deploytix/gamescope/PKGBUILD).
-# Updating it through the AUR replaces it with the upstream Valve build,
-# compiled with different options, which breaks the Steam gamescope session
-# (Steam fails to launch in game mode).
+# gamescope on Deploytix systems is the Deploytix fork (Bazzite's handheld
+# patches on Valve's gamescope) built with a specific set of meson options
+# (see /usr/share/deploytix/gamescope/PKGBUILD).  Updating it through the AUR
+# replaces it with the upstream Valve build, compiled with different options,
+# which breaks the Steam gamescope session (Steam fails to launch in game mode).
 #
-# This tool rebuilds gamescope from the same fork/branch with the exact
-# same PKGBUILD — and therefore the exact same meson options — every time.
-# It is the only supported way to update gamescope on a Deploytix system:
-# a pacman PreTransaction hook (deploytix-gamescope-guard) aborts any
-# gamescope install/upgrade not initiated by this script.
+# This tool is the only supported way to update gamescope on a Deploytix
+# system: a pacman PreTransaction hook (deploytix-gamescope-guard) aborts any
+# gamescope install/upgrade not initiated by this script.  Each run:
+#
+#   1. fetches the fork's branch and Valve's master into a source cache;
+#   2. merges Valve's new commits into the fork's branch.  A merge git cannot
+#      complete on its own (the fork's patches and Valve's changes touch the
+#      same lines) stops the update: nothing is built or installed, and the
+#      conflicting files are listed for a manual merge;
+#   3. builds the package with the canonical PKGBUILD (the same meson options
+#      every time) from that merged source;
+#   4. tests the built package before installing it: its gamescope, with its
+#      own Vulkan layer, runs a Vulkan client off-screen (headless backend)
+#      until the client has presented its frames.  A build that fails this is
+#      not installed;
+#   5. installs it;
+#   6. pushes the merge to the fork, so the fork's branch always holds what is
+#      installed.  A push that fails (no credentials for the fork) is reported
+#      and retried on the next run; the installed build is unaffected.
 #
 # ── Immutable installs ──────────────────────────────────────────────────────
 # On an immutable deployment (immutable_root = true, either the btrfs
@@ -26,24 +40,35 @@
 #     missing ones are reported with the `deploytix update` command that adds
 #     them, rather than failing deep inside makepkg.
 #
-# makepkg itself still runs on the live system: it only writes to the user's
-# cache under $HOME, which is a shared writable subvolume on both backends.
+# git, makepkg and the test only write to the user's cache under $HOME, which
+# is a shared writable subvolume on both backends.
 #
 # Usage:
 #   deploytix-update-gamescope [--check] [--force]
 #
 #   --check   Only report whether an update is available (exit 0 = update
-#             available, exit 10 = already up to date), do not build.
+#             available, exit 10 = already up to date); merge, build and
+#             install nothing.
 #   --force   Rebuild and reinstall even if already at the latest commit.
+#
+# Exit status 3 means Valve's changes conflict with the fork's patches.
 
 set -euo pipefail
 
 PKGNAME="gamescope-git"
 PKGBUILD_SRC="/usr/share/deploytix/gamescope/PKGBUILD"
 GUARD_FLAG="/run/deploytix/gamescope-update-in-progress"
-BUILD_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/deploytix/gamescope-update"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/deploytix"
+BUILD_DIR="$CACHE_DIR/gamescope-update"
+SRC_DIR="$CACHE_DIR/gamescope-src"
 REMOTE="https://github.com/SuperPhenotype/gamescope.git"
 BRANCH="gamescope-ba"
+UPSTREAM="https://github.com/ValveSoftware/gamescope.git"
+UPSTREAM_BRANCH="master"
+
+# A credential prompt would hang a run started from the application menu;
+# fail the network step instead and report it.
+export GIT_TERMINAL_PROMPT=0
 
 # Immutable-backend markers.  These are the same signals deploytix itself
 # dispatches on: immutable::update::ensure_immutable() checks the pairing
@@ -53,14 +78,17 @@ LVM_AB_STATE="/boot/deploytix-slots.conf"
 
 msg()  { printf '\033[1;34m==>\033[0m \033[1m%s\033[0m\n' "$*"; }
 msg2() { printf '  \033[1;32m->\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m==> WARNING:\033[0m %s\n' "$*" >&2; }
 err()  { printf '\033[1;31m==> ERROR:\033[0m %s\n' "$*" >&2; }
 
 usage() {
     cat <<'EOF'
 Usage: deploytix-update-gamescope [--check] [--force]
 
-Rebuilds gamescope (Bazzite fork) from the Deploytix source branch with the
-exact same meson options used at install time, then installs it.
+Merges Valve's latest gamescope changes into the Deploytix fork, builds it
+with the exact meson options used at install time, tests the build, installs
+it, and pushes the merge to the fork. A merge with conflicts stops the update
+before anything is built or installed.
 Do NOT update gamescope through the AUR — that build breaks the Steam
 gamescope session.
 
@@ -69,7 +97,7 @@ On an immutable installation the rebuilt package is installed with
 
 Options:
   --check   Only report whether an update is available (exit 0 = update
-            available, exit 10 = already up to date); do not build.
+            available, exit 10 = already up to date); change nothing.
   --force   Rebuild and reinstall even if already at the latest commit.
   --help    Show this help.
 EOF
@@ -139,7 +167,7 @@ if [[ ! -r "$PKGBUILD_SRC" ]]; then
     exit 1
 fi
 
-# git is needed for the remote check and by makepkg to fetch sources.
+# git is needed for the merge and by makepkg to fetch sources.
 if ! command -v git >/dev/null; then
     if (( IMMUTABLE )); then
         require_preinstalled git || exit 1
@@ -149,7 +177,97 @@ if ! command -v git >/dev/null; then
     fi
 fi
 
-# ── Check whether the remote branch has moved past the installed build ───────
+# ── Source cache: the fork's branch with Valve's changes merged in ───────────
+SRC_GIT=(git -C "$SRC_DIR")
+ORIGIN_REF="refs/remotes/origin/$BRANCH"
+UPSTREAM_REF="refs/remotes/upstream/$UPSTREAM_BRANCH"
+
+# Brings the cache to the fork's branch and fetches Valve's master beside it.
+# A merge an earlier run made but could not push is kept, as long as the fork
+# has not moved since; otherwise the fork's branch wins and the merge is
+# simply made again.
+sync_source() {
+    if [[ ! -d "$SRC_DIR/.git" ]]; then
+        msg "Cloning $REMOTE..."
+        rm -rf "$SRC_DIR"
+        mkdir -p "$CACHE_DIR"
+        git clone --quiet --branch "$BRANCH" "$REMOTE" "$SRC_DIR"
+    fi
+    "${SRC_GIT[@]}" remote set-url origin "$REMOTE"
+    if ! "${SRC_GIT[@]}" remote get-url upstream >/dev/null 2>&1; then
+        "${SRC_GIT[@]}" remote add upstream "$UPSTREAM"
+    fi
+    "${SRC_GIT[@]}" remote set-url upstream "$UPSTREAM"
+
+    msg "Fetching $REMOTE ($BRANCH) and $UPSTREAM ($UPSTREAM_BRANCH)..."
+    if ! "${SRC_GIT[@]}" fetch --quiet origin "+refs/heads/$BRANCH:$ORIGIN_REF" ||
+       ! "${SRC_GIT[@]}" fetch --quiet upstream "+refs/heads/$UPSTREAM_BRANCH:$UPSTREAM_REF"; then
+        err "could not fetch gamescope sources (network down?)"
+        exit 1
+    fi
+
+    # Clear anything an interrupted run left behind.
+    "${SRC_GIT[@]}" merge --abort >/dev/null 2>&1 || true
+    local start="$ORIGIN_REF"
+    if "${SRC_GIT[@]}" rev-parse --verify -q "refs/heads/$BRANCH" >/dev/null &&
+       "${SRC_GIT[@]}" merge-base --is-ancestor "$ORIGIN_REF" "refs/heads/$BRANCH"; then
+        start="refs/heads/$BRANCH"
+    fi
+    "${SRC_GIT[@]}" checkout --quiet --force -B "$BRANCH" "$start"
+    "${SRC_GIT[@]}" reset --quiet --hard
+    "${SRC_GIT[@]}" clean -ffdq
+}
+
+# Number of Valve commits the branch does not have yet.
+upstream_pending() {
+    "${SRC_GIT[@]}" rev-list --count "HEAD..$UPSTREAM_REF"
+}
+
+# Merges Valve's new commits.  Exits with status 3, leaving the cache as it
+# was, when git cannot complete the merge on its own.
+merge_upstream() {
+    local pending="$1"
+    msg "Merging $pending new commit(s) from Valve's gamescope..."
+    local ident=()
+    if [[ -z "$("${SRC_GIT[@]}" config user.email || true)" ]]; then
+        ident=(-c "user.name=Deploytix gamescope updater" -c "user.email=deploytix@localhost")
+    fi
+    if "${SRC_GIT[@]}" "${ident[@]}" merge --quiet --no-ff --no-edit \
+           -m "Merge ValveSoftware/gamescope $UPSTREAM_BRANCH into $BRANCH" "$UPSTREAM_REF" \
+           >/dev/null 2>&1; then
+        msg2 "Merged cleanly: $("${SRC_GIT[@]}" rev-parse --short HEAD)"
+        return 0
+    fi
+    local conflicts
+    conflicts="$("${SRC_GIT[@]}" diff --name-only --diff-filter=U || true)"
+    "${SRC_GIT[@]}" merge --abort >/dev/null 2>&1 || true
+    err "Valve's changes conflict with the fork's patches; gamescope was not changed."
+    if [[ -n "$conflicts" ]]; then
+        err "Conflicting files:"
+        printf '      %s\n' $conflicts >&2
+    fi
+    err ""
+    err "Merge $UPSTREAM ($UPSTREAM_BRANCH) into $REMOTE ($BRANCH) by hand,"
+    err "push it, and run deploytix-update-gamescope again."
+    exit 3
+}
+
+# Pushes a merge the fork does not have yet.  Never fails the run: the build
+# is already installed, and the merge stays in the cache for the next run.
+publish_merge() {
+    if "${SRC_GIT[@]}" merge-base --is-ancestor HEAD "$ORIGIN_REF"; then
+        return 0
+    fi
+    msg "Pushing the merge to $REMOTE ($BRANCH)..."
+    if "${SRC_GIT[@]}" push --quiet origin "$BRANCH:refs/heads/$BRANCH"; then
+        "${SRC_GIT[@]}" update-ref "$ORIGIN_REF" HEAD
+        msg2 "The fork's $BRANCH now matches the installed build."
+    else
+        warn "could not push to $REMOTE (no write access or network down)."
+        warn "The merge is kept in $SRC_DIR and pushed on the next run."
+    fi
+}
+
 installed_ver="$(pacman -Q "$PKGNAME" 2>/dev/null | awk '{print $2}' || true)"
 if [[ -n "$installed_ver" ]]; then
     msg2 "Installed: $PKGNAME $installed_ver"
@@ -157,12 +275,13 @@ else
     msg2 "$PKGNAME is not currently installed"
 fi
 
-msg "Checking $REMOTE ($BRANCH)..."
-remote_full="$(git ls-remote "$REMOTE" "refs/heads/$BRANCH" | awk '{print $1}')"
-if [[ -z "$remote_full" ]]; then
-    err "could not resolve branch '$BRANCH' on $REMOTE (network down?)"
-    exit 1
+sync_source
+pending="$(upstream_pending)"
+if (( pending > 0 )) && ! (( CHECK_ONLY )); then
+    merge_upstream "$pending"
+    pending=0
 fi
+
 # pkgver embeds `git rev-parse --short HEAD`, whose width follows core.abbrev
 # and grows with the object count.  Compare against the installed hash's own
 # length rather than assuming 7, so the check keeps working as the repo grows.
@@ -170,11 +289,12 @@ installed_hash="${installed_ver#*.}"   # r2513.754b539-1 -> 754b539-1
 installed_hash="${installed_hash%%-*}" #                 -> 754b539
 abbrev_len="${#installed_hash}"
 (( abbrev_len >= 7 && abbrev_len <= 40 )) || abbrev_len=7
-remote_short="${remote_full:0:abbrev_len}"
-msg2 "Remote HEAD: $remote_short"
+head_full="$("${SRC_GIT[@]}" rev-parse HEAD)"
+head_short="${head_full:0:abbrev_len}"
+msg2 "Source: $BRANCH at $head_short"
 
 up_to_date=0
-if [[ -n "$installed_ver" && "$installed_hash" == "$remote_short" ]]; then
+if [[ -n "$installed_ver" && "$installed_hash" == "$head_short" ]] && (( pending == 0 )); then
     up_to_date=1
 fi
 
@@ -183,13 +303,18 @@ if (( CHECK_ONLY )); then
         msg "gamescope is up to date ($installed_ver)"
         exit 10
     fi
-    msg "gamescope update available (remote: $remote_short)"
+    if (( pending > 0 )); then
+        msg "gamescope update available: $pending new commit(s) from Valve to merge"
+    else
+        msg "gamescope update available ($BRANCH: $head_short)"
+    fi
     exit 0
 fi
 
 if (( up_to_date )) && ! (( FORCE )); then
-    msg "gamescope is already built from the latest commit ($remote_short); nothing to do."
+    msg "gamescope is already built from the latest commit ($head_short); nothing to do."
     msg2 "Use --force to rebuild anyway."
+    publish_merge
     exit 0
 fi
 
@@ -202,12 +327,19 @@ if (( IMMUTABLE )) && ! command -v deploytix >/dev/null; then
     exit 1
 fi
 
+# The pre-install test runs a Vulkan client under the new gamescope.
+TEST_DEPS=(vulkan-tools libarchive)
+
 # ── Build with the canonical PKGBUILD (exact same meson options) ─────────────
-msg "Rebuilding gamescope from $BRANCH with the Deploytix build configuration..."
+msg "Building gamescope from $BRANCH ($head_short) with the Deploytix build configuration..."
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
 cp "$PKGBUILD_SRC" "$BUILD_DIR/PKGBUILD"
 cd "$BUILD_DIR"
+
+# The PKGBUILD builds from the fork on GitHub unless pointed elsewhere; point it
+# at the merged cache, so what is built is what was merged.
+export DEPLOYTIX_GAMESCOPE_SOURCE="file://$SRC_DIR"
 
 if (( IMMUTABLE )); then
     # No dependency syncing is possible against a read-only /usr, so check the
@@ -221,7 +353,7 @@ if (( IMMUTABLE )); then
     )
     require_preinstalled \
         binutils fakeroot gcc make patch \
-        "${pkgbuild_deps[@]}" || exit 1
+        "${pkgbuild_deps[@]}" "${TEST_DEPS[@]}" || exit 1
     msg2 "All build prerequisites present."
 
     # --syncdeps would shell out to `pacman -S`; deps are verified above.
@@ -229,8 +361,8 @@ if (( IMMUTABLE )); then
 else
     # base-devel is assumed present by makepkg (AUR convention) but is not
     # guaranteed on every deployment; --needed makes this a no-op when it is.
-    msg2 "Ensuring build prerequisites (base-devel)..."
-    sudo pacman -S --needed --noconfirm base-devel
+    msg2 "Ensuring build and test prerequisites..."
+    sudo pacman -S --needed --noconfirm base-devel "${TEST_DEPS[@]}"
 
     # --syncdeps pulls makedepends via sudo pacman; --cleanbuild guarantees a
     # pristine srcdir so stale build artifacts can never leak into the package.
@@ -245,6 +377,52 @@ if [[ -z "$pkgfile" ]]; then
     err "makepkg completed but no ${PKGNAME} package was produced in $BUILD_DIR"
     exit 1
 fi
+
+# ── Test the package before installing it ────────────────────────────────────
+# gamescope and its Vulkan layer talk over a private protocol that changes
+# between versions, so the test runs the package's gamescope with the
+# package's own layer (the installed one may be older).  VK_IMPLICIT_LAYER_PATH
+# replaces the loader's implicit-layer search, so no other layer is loaded.
+# vkcube exits 0 once it has presented its frames; a gamescope that cannot
+# start, a layer that cannot create a swapchain, or frames that never complete
+# all fail the test (the last by the timeout).
+smoke_test() {
+    local root="$BUILD_DIR/test-root" layers="$BUILD_DIR/test-layers"
+    local manifest="VkLayer_FROG_gamescope_wsi.x86_64.json" log="$BUILD_DIR/test.log"
+    rm -rf "$root" "$layers"
+    mkdir -p "$root" "$layers"
+    bsdtar -xf "$pkgfile" -C "$root" usr
+    sed "s#\"library_path\": *\"/usr/lib/#\"library_path\": \"$root/usr/lib/#" \
+        "$root/usr/share/vulkan/implicit_layer.d/$manifest" > "$layers/$manifest"
+    if ! grep -q "\"$root/usr/lib/" "$layers/$manifest"; then
+        err "the package's Vulkan layer manifest has an unexpected library path."
+        return 1
+    fi
+
+    local rc=0
+    timeout 90 env -u WAYLAND_DISPLAY -u DISPLAY \
+        PATH="$root/usr/bin:$PATH" VK_IMPLICIT_LAYER_PATH="$layers" \
+        "$root/usr/bin/gamescope" --backend headless -W 1280 -H 800 -r 60 \
+        -- vkcube --c 300 > "$log" 2>&1 || rc=$?
+    if (( rc != 0 )); then
+        if (( rc == 124 )); then
+            err "the test client did not finish under the new gamescope within 90 seconds."
+        else
+            err "the new gamescope failed its test (exit $rc)."
+        fi
+        err "Last lines of $log:"
+        tail -n 15 "$log" >&2 || true
+        return 1
+    fi
+    return 0
+}
+
+msg "Testing the build (off-screen Vulkan client under the new gamescope)..."
+if ! smoke_test; then
+    err "the new build was not installed; the current gamescope is unchanged."
+    exit 1
+fi
+msg2 "Test passed."
 
 # ── Install — raise the guard flag so the pacman hook lets this through ──────
 # The flag must never outlive this script: if it lingered (e.g. Ctrl-C while
@@ -283,6 +461,8 @@ if (( rc != 0 )); then
     fi
     exit "$rc"
 fi
+
+publish_merge
 
 # Step out of BUILD_DIR before removing it, or every subshell below inherits a
 # deleted cwd and bash warns about getcwd.

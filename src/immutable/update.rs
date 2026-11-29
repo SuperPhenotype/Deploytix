@@ -245,21 +245,31 @@ pub fn classify_args(extra: &[String]) -> (Vec<String>, Vec<String>) {
 /// questions. `--color never` keeps escape codes out from around those
 /// questions (a `Color` line in pacman.conf would otherwise add them), and
 /// `--noprogressbar` keeps the transcript to lines.
+///
+/// Every command may overwrite the gamescope updater's files
+/// ([`crate::configure::gamescope_update::PACKAGED_PATHS`]): older installs
+/// wrote them without a package, and the `deploytix-git` that now ships them
+/// would otherwise fail pacman's file-conflict check on those systems.
 pub fn pacman_cmds(staged_files: &[String], names: &[String], upgrade: bool) -> Vec<String> {
-    const PACMAN: &str = "pacman --noprogressbar --color never";
+    let mut pacman = String::from("pacman --noprogressbar --color never");
+    for path in crate::configure::gamescope_update::PACKAGED_PATHS {
+        pacman.push_str(" --overwrite ");
+        pacman.push_str(path);
+    }
+    let pacman = pacman.as_str();
     let mut cmds = Vec::new();
     if upgrade || (staged_files.is_empty() && names.is_empty()) {
-        let mut c = format!("{PACMAN} -Syu");
+        let mut c = format!("{pacman} -Syu");
         for n in names {
             c.push(' ');
             c.push_str(n);
         }
         cmds.push(c);
     } else if !names.is_empty() {
-        cmds.push(format!("{PACMAN} -S {}", names.join(" ")));
+        cmds.push(format!("{pacman} -S {}", names.join(" ")));
     }
     if !staged_files.is_empty() {
-        cmds.push(format!("{PACMAN} -U {}", staged_files.join(" ")));
+        cmds.push(format!("{pacman} -U {}", staged_files.join(" ")));
     }
     cmds
 }
@@ -783,17 +793,26 @@ mod tests {
         assert_valid_shell(&s);
     }
 
+    /// What every pacman command from [`pacman_cmds`] starts with.
+    fn prefix() -> String {
+        let mut p = String::from("pacman --noprogressbar --color never");
+        for path in crate::configure::gamescope_update::PACKAGED_PATHS {
+            p.push_str(&format!(" --overwrite {path}"));
+        }
+        p
+    }
+
     #[test]
     fn pacman_cmds_full_upgrade_vs_repo_names_vs_local_files() {
         // No args → full upgrade.
         assert_eq!(
             pacman_cmds(&[], &[], false),
-            vec!["pacman --noprogressbar --color never -Syu"]
+            vec![format!("{} -Syu", prefix())]
         );
         // Repo names → install only: no refresh, no upgrade.
         assert_eq!(
             pacman_cmds(&[], &["vim".to_string(), "git".to_string()], false),
-            vec!["pacman --noprogressbar --color never -S vim git"]
+            vec![format!("{} -S vim git", prefix())]
         );
         // Local files → -U (no DB sync).
         assert_eq!(
@@ -802,9 +821,10 @@ mod tests {
                 &[],
                 false
             ),
-            vec![
-                "pacman --noprogressbar --color never -U /var/cache/deploytix-update/a.pkg.tar.zst"
-            ]
+            vec![format!(
+                "{} -U /var/cache/deploytix-update/a.pkg.tar.zst",
+                prefix()
+            )]
         );
     }
 
@@ -825,11 +845,11 @@ mod tests {
     fn an_explicit_upgrade_upgrades_and_installs_together() {
         assert_eq!(
             pacman_cmds(&[], &["vim".to_string()], true),
-            vec!["pacman --noprogressbar --color never -Syu vim"]
+            vec![format!("{} -Syu vim", prefix())]
         );
         assert_eq!(
             pacman_cmds(&[], &[], true),
-            vec!["pacman --noprogressbar --color never -Syu"]
+            vec![format!("{} -Syu", prefix())]
         );
     }
 

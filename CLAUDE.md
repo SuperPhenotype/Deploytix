@@ -115,6 +115,16 @@ writable (unlike `/` and `/usr`), survives a reboot (unlike the boot-wiped
 rbind-mounted into every snapshot set's chroot, so `file:///var/lib/deploytix-repo`
 resolves inside a `deploytix update` transaction as well as on the host.
 
+**Gamescope updater** (`src/resources/gamescope_update/`, `configure::gamescope_update`):
+`deploytix-update-gamescope` keeps a source cache (`~/.cache/deploytix/gamescope-src`),
+merges ValveSoftware/gamescope `master` into the fork's `gamescope-ba`, builds it with
+the canonical PKGBUILD (`DEPLOYTIX_GAMESCOPE_SOURCE` points it at the cache), tests the
+package headless with its own WSI layer (`vkcube` under its gamescope), installs, then
+pushes the merge. A conflicting merge exits 3 and changes nothing. Its files ship in
+`deploytix-git`; older installs wrote them unowned, so `pacman_cmds` passes `--overwrite`
+for exactly `PACKAGED_PATHS`. Keep the canonical PKGBUILD's meson options in sync with
+`vendor/gamescope/pkg/PKGBUILD`.
+
 **Install pipeline as data**: `Installer::pipeline()` returns the ordered
 `Vec<Step>` this config calls for; `run_phases()` loops over it and derives
 progress from the step weights. Adding or reordering a step means editing that
