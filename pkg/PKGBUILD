@@ -1,7 +1,7 @@
 # Maintainer: superphenotype
 pkgbase=deploytix-git
 pkgname=('deploytix-git' 'deploytix-gui-git' 'deploytix-update-gui-git')
-pkgver=1.5.2.r28.g32cbf8c
+pkgver=1.5.2.r31.gb2bed4a
 pkgrel=1
 pkgdesc="Automated Artix Linux deployment installer for removable media and disks"
 arch=('x86_64')
