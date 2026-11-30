@@ -983,6 +983,10 @@ impl AppState {
 
         let tx = self.begin("Building AUR packages...");
         self.logs.clear();
+        self.console.clear();
+        self.question = None;
+        self.phase = None;
+        self.download = Download::default();
         self.tab = Tab::Progress;
         let opts = AurInstallOptions {
             keep_sets: self.keep_sets,
@@ -990,7 +994,10 @@ impl AppState {
         };
 
         thread::spawn(move || {
-            let cmd = command_runner_logging_to(&tx);
+            // The build streams to the console pane, and its steps replace
+            // the status line, as in an update.
+            let console: ConsoleHandle = Arc::new(Mutex::new(GuiConsole::new(tx.clone())));
+            let cmd = command_runner_logging_to(&tx).with_console(console);
             let _ = tx.send(Msg::Status(
                 "Building from source — this can take a long time.".to_string(),
             ));

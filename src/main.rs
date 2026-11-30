@@ -626,8 +626,13 @@ fn cmd_aur(packages: Vec<String>, keep: usize, reboot: bool, dry_run: bool) -> R
     use deploytix::aur::capability;
     use deploytix::aur::install::{run_aur_install, AurInstallOptions};
     use deploytix::utils::command::CommandRunner;
+    use deploytix::utils::console::{ConsoleHandle, Terminal};
+    use std::sync::{Arc, Mutex};
 
-    let cmd = CommandRunner::new(dry_run);
+    // The build streams here like `deploytix update`'s pacman: without a
+    // console its output was dropped, and a failed build showed no reason.
+    let console: ConsoleHandle = Arc::new(Mutex::new(Terminal::for_stdin()));
+    let cmd = CommandRunner::new(dry_run).with_console(console);
     let cap = capability::probe(&cmd, "");
 
     println!("AUR build");
