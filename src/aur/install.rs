@@ -169,7 +169,7 @@ pub fn run_aur_install(
 
         // The initramfs is shared too, so regenerate it inside the set: if the
         // build broke it, this fails and the transaction is discarded.
-        cmd.run_in_chroot(target, "mkinitcpio -P")?;
+        crate::immutable::rebuild_initramfs(cmd, target)?;
 
         let after = history::query_packages(cmd, target);
         Ok(history::diff(&before, &after))
@@ -200,7 +200,11 @@ pub(crate) fn build_in_target(
     // which the kernel caps at half of RAM.
     build::ensure_build_root(cmd, target, build_user)?;
 
-    cmd.run_in_chroot(target, &build_cmd(helper, build_user, packages))?;
+    cmd.announce(&format!(
+        "Building AUR packages with {helper}: {}. This can take a long time.",
+        packages.join(", ")
+    ));
+    cmd.run_streaming_in_chroot(target, &build_cmd(helper, build_user, packages))?;
 
     // A build that installs into /boot or replaces the kernel affects every
     // snapshot set at once, because /boot is shared and not snapshotted.

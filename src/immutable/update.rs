@@ -241,7 +241,7 @@ pub fn classify_args(extra: &[String]) -> (Vec<String>, Vec<String>) {
 ///   "missing database" error).
 ///
 /// None of them pass `--noconfirm`: they are run through
-/// [`CommandRunner::run_pacman_in_chroot`], whose console answers pacman's
+/// [`CommandRunner::run_streaming_in_chroot`], whose console answers pacman's
 /// questions. `--color never` keeps escape codes out from around those
 /// questions (a `Color` line in pacman.conf would otherwise add them), and
 /// `--noprogressbar` keeps the transcript to lines.
@@ -314,7 +314,7 @@ pub(crate) fn run_pacman_cmds(
     upgrade: bool,
 ) -> Result<()> {
     for pac in pacman_cmds(staged_files, names, upgrade) {
-        match cmd.run_pacman_in_chroot(target, &pac) {
+        match cmd.run_streaming_in_chroot(target, &pac) {
             Ok(_) => {}
             Err(DeploytixError::CommandFailed { command, stderr }) if is_install_only(&pac) => {
                 let stderr = match stale_lists_hint(&stderr) {
@@ -614,6 +614,7 @@ where
 
     match result {
         Ok(_) => {
+            cmd.announce("Staging the snapshot for the next boot...");
             // `id` is the newest set by construction (ids are epoch seconds),
             // so this is always a step forward, never back onto an older one.
             boot::activate_target(cmd, &devices, &snapshot::set_root_subvol(&id))?;
@@ -715,7 +716,7 @@ pub fn run_update(
         }
         let after = history::query_packages(cmd, target);
         // Regenerate the (shared) initramfs from within the updated set.
-        cmd.run_in_chroot(target, "mkinitcpio -P")?;
+        crate::immutable::rebuild_initramfs(cmd, target)?;
         let changes = history::diff(&before, &after);
         // pacman exits 0 on a transaction that changed nothing, so an update
         // that quietly installed none of the requested packages would otherwise

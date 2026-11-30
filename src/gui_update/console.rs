@@ -27,7 +27,9 @@ pub enum Phase {
     Verifying,
     Installing,
     Hooks,
-    /// pacman has exited; the rest of the transaction is deploytix's.
+    /// pacman has exited; the rest of the transaction is deploytix's, and
+    /// each of its steps replaces this with its own description
+    /// ([`Msg::Step`]).
     Finishing,
 }
 
@@ -53,9 +55,7 @@ impl Phase {
             Self::Verifying => "Verifying packages...",
             Self::Installing => "Installing packages...",
             Self::Hooks => "Running post-transaction hooks...",
-            Self::Finishing => {
-                "pacman finished. Rebuilding the initramfs and staging the snapshot..."
-            }
+            Self::Finishing => "pacman finished. Continuing the update...",
         }
     }
 }
@@ -159,6 +159,11 @@ pub struct GuiConsole {
     tx: Sender<Msg>,
     /// The line pacman is part-way through, to read phases from whole lines.
     line: String,
+    /// deploytix has announced a step of its own. From then on the output is
+    /// a build's or mkinitcpio's, not the transaction's pacman: lines that
+    /// look like pacman's phases (makepkg's dependency pacman prints them) or
+    /// its exit must not replace the step's description.
+    in_own_step: bool,
 }
 
 impl GuiConsole {
@@ -166,11 +171,15 @@ impl GuiConsole {
         Self {
             tx,
             line: String::new(),
+            in_own_step: false,
         }
     }
 
     fn line_done(&mut self) {
         let line = std::mem::take(&mut self.line);
+        if self.in_own_step {
+            return;
+        }
         if let Some(phase) = Phase::of(&line) {
             let _ = self.tx.send(Msg::Phase(phase));
         } else if let Some(bytes) = download_size(&line) {
@@ -194,7 +203,15 @@ impl Console for GuiConsole {
 
     fn finished(&mut self, _status: ExitStatus) {
         self.line_done();
-        let _ = self.tx.send(Msg::Phase(Phase::Finishing));
+        if !self.in_own_step {
+            let _ = self.tx.send(Msg::Phase(Phase::Finishing));
+        }
+    }
+
+    fn step(&mut self, text: &str) {
+        self.line_done();
+        self.in_own_step = true;
+        let _ = self.tx.send(Msg::Step(text.to_string()));
     }
 
     fn ask(&mut self, question: &Question) -> Answer {
@@ -316,6 +333,38 @@ mod tests {
             })
             .collect();
         assert_eq!(got, ["1048576", "Downloading", "Finishing"]);
+    }
+
+    /// Once deploytix announces a step of its own, the step stays on screen:
+    /// a build's output that looks like pacman's phases (makepkg's dependency
+    /// pacman prints them) and the build command's exit don't replace it.
+    #[test]
+    fn an_announced_step_is_not_replaced_by_the_output_that_follows() {
+        let (tx, rx) = channel();
+        let mut c = GuiConsole::new(tx);
+        c.output(":: Running post-transaction hooks...\n");
+        c.finished(std::process::Command::new("true").status().unwrap());
+        c.step("Building AUR packages with yay: kwin-x11.");
+        c.output("resolving dependencies...\n:: Retrieving packages...\n");
+        c.finished(std::process::Command::new("true").status().unwrap());
+        c.step("Rebuilding the initramfs...");
+        let got: Vec<String> = rx
+            .try_iter()
+            .filter_map(|m| match m {
+                Msg::Phase(p) => Some(format!("{p:?}")),
+                Msg::Step(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "Hooks",
+                "Finishing",
+                "Building AUR packages with yay: kwin-x11.",
+                "Rebuilding the initramfs..."
+            ]
+        );
     }
 
     #[test]

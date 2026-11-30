@@ -370,7 +370,7 @@ pub fn run_update(
         // running slot's /usr is a read-only verity image the helper cannot
         // write — so they go back in here, before the slot is sealed.
         crate::install::packages::reapply_hhd_patches(cmd, &t);
-        cmd.run_in_chroot(&t, "mkinitcpio -P")?;
+        crate::immutable::rebuild_initramfs(cmd, &t)?;
         Ok(history::diff(&before, &after))
     })();
 
@@ -437,6 +437,7 @@ pub fn run_update(
     }
 
     // Seal the freshly built slot with a new dm-verity tree and repoint boot.
+    cmd.announce("Sealing the slot (dm-verity) and staging it for the next boot...");
     let data_dev = lv_path(&vg, root_lv);
     let hash_dev = lv_path(&vg, hash_lv);
     let roothash = crate::configure::verity::format_verity(cmd, &data_dev, &hash_dev)?;

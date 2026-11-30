@@ -71,11 +71,15 @@ The pipeline is feature-driven: each step checks flags (encryption, LVM thin, su
 **CommandRunner**: All system commands (`mkfs`, `cryptsetup`, `mount`, etc.) go through `CommandRunner` which respects dry-run mode. Use `cmd.run()` for host commands and `cmd.run_in_chroot()` for chroot execution.
 
 **Pacman questions** (`utils/console.rs`): the `deploytix update` transaction runs
-pacman through `cmd.run_pacman_in_chroot()`, which streams its output to an
+pacman through `cmd.run_streaming_in_chroot()`, which streams its output to an
 attached `Console` and lets it answer pacman's questions (`Unattended`, the
 `--noconfirm` defaults, when none is attached). Those commands must not pass
 `--noconfirm`: a declined conflict question ("Remove plasma-x11-session?") is
-exactly what used to fail an update with no way to say yes.
+exactly what used to fail an update with no way to say yes. The AUR build and
+mkinitcpio stream through the same console, and each of deploytix's own steps after
+pacman is announced with `cmd.announce()` (`Console::step`: the GUI's status line,
+`==>` on the terminal), so a long build is never shown under the previous step's name.
+Every transaction regenerates the initramfs through `immutable::rebuild_initramfs`.
 
 **Partition Layout Abstraction**: `ComputedLayout` and `PartitionDef` in `disk/layouts.rs` are generic across all layout types. Downstream code (`format_all_partitions()`, `generate_fstab()`, `generate_crypttab()`) works identically for Standard, Minimal, LVM Thin, and Custom layouts. Encryption and LVM are applied as layers, not separate code paths.
 

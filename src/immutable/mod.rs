@@ -220,6 +220,19 @@ pub fn mount_writable_path_binds(cmd: &CommandRunner, install_root: &str) -> Res
 
 /// Whether the initramfs mounts `mount_point` itself, making an fstab entry for
 /// it wrong. See [`INITRAMFS_OWNED_MOUNTPOINTS`].
+/// Regenerate the initramfs inside a transaction's `target`, announced as
+/// its own step and with mkinitcpio's output streamed to the console.
+///
+/// `/boot` is shared, so every transaction regenerates it from inside the new
+/// set or slot: if the transaction broke it, this fails and the transaction is
+/// discarded. One place, so every update, AUR build and removal shows it the
+/// same way.
+pub fn rebuild_initramfs(cmd: &CommandRunner, target: &str) -> Result<()> {
+    cmd.announce("Rebuilding the initramfs...");
+    cmd.run_streaming_in_chroot(target, "mkinitcpio -P")?;
+    Ok(())
+}
+
 pub fn initramfs_owned_mount(mount_point: &str) -> bool {
     INITRAMFS_OWNED_MOUNTPOINTS.contains(&mount_point)
 }

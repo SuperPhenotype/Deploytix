@@ -808,7 +808,7 @@ pub fn run_remove(cmd: &CommandRunner, packages: &[String], opts: &RemoveOptions
                 // Regenerate the (shared) initramfs from within the set. If the
                 // removal took out something the initramfs needs, this fails and
                 // the whole transaction is discarded — which is the point.
-                cmd.run_in_chroot(target, "mkinitcpio -P")?;
+                crate::immutable::rebuild_initramfs(cmd, target)?;
                 Ok(())
             })();
 

@@ -113,6 +113,10 @@ pub trait Console {
     fn ask(&mut self, question: &Question) -> Answer;
     /// pacman has exited and all its output has been passed on.
     fn finished(&mut self, _status: ExitStatus) {}
+    /// deploytix has moved on to a step of its own after pacman, such as
+    /// building AUR packages or rebuilding the initramfs; `text` describes it.
+    /// Sent through [`CommandRunner::announce`](crate::utils::command::CommandRunner::announce).
+    fn step(&mut self, _text: &str) {}
 }
 
 /// A console shared with the [`CommandRunner`](crate::utils::command::CommandRunner)
@@ -192,6 +196,11 @@ impl Console for Terminal {
             }
             None => Answer::Cancel,
         }
+    }
+
+    fn step(&mut self, text: &str) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "==> {text}").and_then(|_| out.flush());
     }
 }
 

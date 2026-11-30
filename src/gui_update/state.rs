@@ -117,6 +117,9 @@ pub enum Msg {
     Question(Box<PendingQuestion>),
     /// pacman moved on to another part of the transaction.
     Phase(Phase),
+    /// deploytix moved on to a step of its own after pacman; shown in place
+    /// of pacman's phase.
+    Step(String),
     /// What pacman is about to download, in bytes.
     DownloadSize(u64),
     /// A refresh completed.
@@ -504,6 +507,10 @@ impl AppState {
     fn apply(&mut self, msg: Msg) {
         match msg {
             Msg::Status(s) => self.status = s,
+            Msg::Step(s) => {
+                self.phase = None;
+                self.status = s;
+            }
             Msg::Log(l) => self.logs.push(l),
             Msg::Console(text) => self.console.push(&text),
             Msg::Phase(phase) => {

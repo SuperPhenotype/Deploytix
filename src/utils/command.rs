@@ -212,7 +212,7 @@ pub struct CommandRunner {
     recorder: Option<Sender<OperationRecord>>,
     policy: Option<PolicyHandle>,
     /// Who answers the questions of a pacman run through
-    /// [`CommandRunner::run_pacman_in_chroot`]; [`Unattended`] when unset.
+    /// [`CommandRunner::run_streaming_in_chroot`]; [`Unattended`] when unset.
     console: Option<ConsoleHandle>,
     /// Where chroot commands land.  Always the local machine today; the field
     /// exists so that "which host" is a value rather than an assumption baked
@@ -258,7 +258,7 @@ impl CommandRunner {
     }
 
     /// Attach a console that streams the output of, and answers the questions
-    /// asked by, pacman runs made through [`Self::run_pacman_in_chroot`].
+    /// asked by, pacman runs made through [`Self::run_streaming_in_chroot`].
     pub fn with_console(mut self, console: ConsoleHandle) -> Self {
         self.console = Some(console);
         self
@@ -351,7 +351,7 @@ impl CommandRunner {
     /// The transcript is recorded as the command's stdout. A failure's error
     /// carries the transcript's tail, which is where pacman's question and
     /// its reason for giving up both are.
-    pub fn run_pacman_in_chroot(
+    pub fn run_streaming_in_chroot(
         &self,
         chroot_path: &str,
         command: &str,
@@ -396,11 +396,22 @@ impl CommandRunner {
         }
     }
 
+    /// Tell the attached console that deploytix has moved on to `text`, a step
+    /// of its own (building AUR packages, rebuilding the initramfs, staging the
+    /// snapshot), so a long step is never shown under the previous one's name.
+    /// Logged either way.
+    pub fn announce(&self, text: &str) {
+        info!("{text}");
+        if let Some(handle) = &self.console {
+            handle.lock().unwrap_or_else(|p| p.into_inner()).step(text);
+        }
+    }
+
     /// Run a host command with its output streamed to the attached console
     /// ([`Unattended`] when none is), for a long command whose progress the
     /// user should see as it happens, such as a build.
     ///
-    /// Unlike [`Self::run_pacman_in_chroot`] the exit status is returned, not
+    /// Unlike [`Self::run_streaming_in_chroot`] the exit status is returned, not
     /// turned into an error: callers that give exit codes meanings read them.
     /// `label` names the command in the recorder and in dry-run output.
     pub fn run_streaming(&self, command: Command, label: &str) -> Result<Option<ConsoleRun>> {
@@ -566,7 +577,7 @@ mod tests {
         let cmd = CommandRunner::new(false)
             .with_host(&ShellHost)
             .with_recorder(tx);
-        match cmd.run_pacman_in_chroot("/target", CONFLICT) {
+        match cmd.run_streaming_in_chroot("/target", CONFLICT) {
             Err(DeploytixError::CommandFailed { stderr, .. }) => {
                 // The question pacman was refused, not just its verdict.
                 assert!(stderr.contains("Remove b? [y/N] n"), "{stderr}");
@@ -589,7 +600,7 @@ mod tests {
             .with_host(&ShellHost)
             .with_console(console);
         let run = cmd
-            .run_pacman_in_chroot("/target", CONFLICT)
+            .run_streaming_in_chroot("/target", CONFLICT)
             .unwrap()
             .unwrap();
         assert!(run.transcript.contains("removed b"), "{}", run.transcript);
@@ -599,7 +610,7 @@ mod tests {
     fn dry_run_pacman_runs_nothing() {
         let cmd = CommandRunner::new(true).with_host(&ShellHost);
         assert!(cmd
-            .run_pacman_in_chroot("/target", "exit 1")
+            .run_streaming_in_chroot("/target", "exit 1")
             .unwrap()
             .is_none());
     }
