@@ -873,4 +873,81 @@ mod tests {
             "and checks which one it was"
         );
     }
+
+    /// Run deploytix-restart-greetd's s6 branch against a fake `/run` and
+    /// stub s6 tools, returning what the stubs were called with.
+    ///
+    /// `scandir` lists the names present under `/run/service`; `rc_names`
+    /// the names `s6-rc -d change` accepts. The stubs log `tool args` lines.
+    fn run_s6_restart(case: &str, scandir: &[&str], rc_names: &[&str]) -> (bool, String) {
+        let root = std::path::PathBuf::from(test_root(&format!("s6-{case}")));
+        let bin = root.join("bin");
+        fs::create_dir_all(root.join("run/s6-rc")).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        for name in scandir {
+            fs::create_dir_all(root.join("run/service").join(name)).unwrap();
+        }
+        let log = root.join("calls");
+        let stub = |tool: &str, body: &str| {
+            let path = bin.join(tool);
+            fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\necho \"{tool} $*\" >> {}\n{body}\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stub("s6-svc", "exit 0");
+        let accepted = rc_names.join(" ");
+        stub(
+            "s6-rc",
+            &format!("for n in {accepted}; do [ \"$3\" = \"$n\" ] && exit 0; done; exit 1"),
+        );
+        let script = RESTART_GREETD.replace("/run/", &format!("{}/run/", root.display()));
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .status()
+            .unwrap();
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&root);
+        (status.success(), calls)
+    }
+
+    #[test]
+    fn s6_restart_uses_the_service_name_deploytix_writes() {
+        // configure_greetd writes plain `greetd` (s6-frontend naming).
+        let (ok, calls) = run_s6_restart("plain", &["greetd"], &[]);
+        assert!(ok);
+        assert!(calls.contains("s6-svc -t"), "{calls}");
+        assert!(calls.contains("/run/service/greetd\n"), "{calls}");
+    }
+
+    #[test]
+    fn s6_restart_still_handles_the_old_srv_name() {
+        let (ok, calls) = run_s6_restart("legacy", &["greetd-srv"], &[]);
+        assert!(ok);
+        assert!(calls.contains("/run/service/greetd-srv"), "{calls}");
+    }
+
+    #[test]
+    fn s6_restart_falls_back_to_s6_rc_with_the_name_it_accepts() {
+        let (ok, calls) = run_s6_restart("rc", &[], &["greetd"]);
+        assert!(ok, "{calls}");
+        assert!(calls.contains("s6-rc -u change greetd\n"), "{calls}");
+
+        let (ok, calls) = run_s6_restart("rc-legacy", &[], &["greetd-srv"]);
+        assert!(ok, "{calls}");
+        assert!(calls.contains("s6-rc -u change greetd-srv"), "{calls}");
+    }
+
+    #[test]
+    fn s6_restart_fails_when_no_greetd_service_exists() {
+        let (ok, _) = run_s6_restart("none", &[], &[]);
+        assert!(!ok);
+    }
 }

@@ -524,7 +524,7 @@ several init systems can coexist on disk):
 |-----------|------|-----------------|
 | `/run/runit` exists | runit | `sv restart greetd` |
 | `/run/openrc` exists | OpenRC | `rc-service greetd restart` |
-| `/run/s6-rc` exists | s6 | `s6-svc -t /run/service/greetd-srv` (fallback: `s6-rc -d/-u change greetd-srv`) |
+| `/run/s6-rc` exists | s6 | `s6-svc -t /run/service/greetd` (fallback: `s6-rc -d/-u change greetd`); each also tries the pre-s6-frontend name `greetd-srv` |
 | `/run/dinitctl` socket or dinit running | dinit | `dinitctl restart greetd` |
 
 If none of the runtime markers match, it falls back to trying whichever

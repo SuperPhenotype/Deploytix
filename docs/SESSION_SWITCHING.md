@@ -89,7 +89,7 @@ install time by `setup_session_switching()` (`DEPLOY_FILES`, `GENERATED_FILES`).
 | `/usr/bin/session-select` | `session-select.sh` | Write sentinel + end the current session (the switch mechanism) |
 | `/usr/bin/steamos-session-select` | symlink → `session-select` | What Steam actually calls |
 | `/usr/bin/return-to-gamemode` | `return-to-gamemode.sh` | Desktop-side switch back to Game Mode |
-| `/usr/bin/deploytix-restart-greetd` | `deploytix-restart-greetd.sh` | Init-agnostic greetd restart (runit `sv`, OpenRC `rc-service`, s6 `s6-svc`/`s6-rc` on `greetd-srv`, dinit `dinitctl`); detects init by runtime state dir, not installed binaries |
+| `/usr/bin/deploytix-restart-greetd` | `deploytix-restart-greetd.sh` | Init-agnostic greetd restart (runit `sv`, OpenRC `rc-service`, s6 `s6-svc`/`s6-rc` on `greetd`, falling back to the pre-s6-frontend name `greetd-srv`, dinit `dinitctl`); detects init by runtime state dir, not installed binaries |
 | `/usr/bin/steamos-update`, `/usr/bin/jupiter-biosupdate`, `/usr/bin/steamos-select-branch` | stubs | satisfy Steam `-steamdeck` probes; log their invocations |
 | `/usr/bin/steam-login-check` | `steam-login-check.sh` | exit 0 iff `loginusers.vdf` has a remembered account |
 | `/usr/bin/steam-first-login` + `/etc/xdg/autostart/deploytix-steam-first-login.desktop` | | desktop-side windowed Steam sign-in, auto-returns to gamemode |
