@@ -6,7 +6,8 @@
 # the desktop session and relaunches the session manager in gamescope
 # mode (the default).
 #
-# Requires: passwordless sudo for `deploytix-restart-greetd`.
+# Requires: passwordless sudo for `setsid /usr/bin/deploytix-restart-greetd`
+# (the installer's /etc/sudoers.d/20-deploytix-session-switch).
 
 set -eu
 

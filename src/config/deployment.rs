@@ -24,6 +24,11 @@ pub struct DeploymentConfig {
     /// validating. Current builds keep the secrets and never set it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secrets_redacted: bool,
+    /// Which secrets were missing from the config and where they were found
+    /// ([`resolve_missing_secrets`](Self::resolve_missing_secrets)). Never
+    /// serialized.
+    #[serde(skip)]
+    pub secret_sources: super::secrets::SecretSources,
 }
 
 /// One user-defined data partition.
@@ -241,9 +246,23 @@ pub struct UserConfig {
     /// Additional groups
     #[serde(default = "default_groups")]
     pub groups: Vec<String>,
-    /// Create as sudoer (wheel group)
+    /// Make the user an administrator: the `wheel` and `adm` groups and sudo.
     #[serde(default = "default_true")]
     pub sudoer: bool,
+    /// Let wheel use sudo without typing a password. Off by default: sudo
+    /// asks for the user's password. (deploytix's own AUR builds and the
+    /// session switcher get narrow rules of their own and do not need this.)
+    #[serde(default)]
+    pub sudo_nopasswd: bool,
+    /// Root's password. Left out, it is filled in like the user's password:
+    /// `DEPLOYTIX_ROOT_PASSWORD`, a prompt, or generated. Ignored with
+    /// `lock_root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_password: Option<String>,
+    /// Lock root instead of giving it a password, so the system is
+    /// administered only through sudo. Needs `sudoer`.
+    #[serde(default)]
+    pub lock_root: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -946,9 +965,9 @@ impl DeploymentConfig {
         self.disk.encryption && self.disk.filesystem == Filesystem::Zfs
     }
 
-    /// The passwords an install cannot run without. `install -c` asks for a
-    /// missing one first ([`prompt_for_missing_secrets`](Self::prompt_for_missing_secrets),
-    /// only with a terminal), so reaching here without one is an error.
+    /// The passwords an install cannot run without. `install -c` fills in a
+    /// missing one first ([`resolve_missing_secrets`](Self::resolve_missing_secrets)),
+    /// so reaching here without one means that step was skipped.
     fn validate_secrets(&self) -> Result<()> {
         if self.user.password.is_empty() {
             return Err(DeploytixError::ValidationError(
@@ -960,51 +979,19 @@ impl DeploymentConfig {
                 "Encryption password required when encryption is enabled".to_string(),
             ));
         }
-        Ok(())
-    }
-
-    /// Ask for the secrets a config file leaves out, so a config without
-    /// passwords still installs instead of failing validation.
-    ///
-    /// The LUKS passphrase and the user's password are asked for whenever
-    /// they are missing. The Wi-Fi passphrase only for a config marked
-    /// `secrets_redacted`: otherwise an SSID without one is an open network.
-    /// Without a terminal nothing is asked, and [`validate`](Self::validate)
-    /// names what is missing, so an unattended run fails instead of hanging.
-    pub fn prompt_for_missing_secrets(&mut self) -> Result<()> {
-        use std::io::IsTerminal;
-        let missing_luks = self.disk.encryption && self.disk.encryption_password.is_none();
-        let missing_user = self.user.password.is_empty();
-        if !(missing_luks || missing_user || self.secrets_redacted)
-            || !std::io::stdin().is_terminal()
-        {
-            return Ok(());
-        }
-        println!("This config does not include every password; enter the missing ones.");
-        if self.disk.encryption && self.disk.encryption_password.is_none() {
-            self.disk.encryption_password = Some(prompt_password("Encryption password", true)?);
-        }
-        if self.user.password.is_empty() {
-            self.user.password =
-                prompt_password(&format!("Password for user {}", self.user.name), true)?;
-        }
-        if let (true, Some(ssid)) = (self.secrets_redacted, self.network.wifi_ssid.clone()) {
-            if self.network.wifi_password.is_none() {
-                let psk =
-                    dialoguer::Password::with_theme(&dialoguer::theme::ColorfulTheme::default())
-                        .with_prompt(format!(
-                            "Wi-Fi passphrase for '{}' (leave empty for an open network)",
-                            ssid
-                        ))
-                        .allow_empty_password(true)
-                        .interact()
-                        .map_err(|_| DeploytixError::UserCancelled)?;
-                if !psk.is_empty() {
-                    self.network.wifi_password = Some(psk);
-                }
+        if self.user.lock_root {
+            if !self.user.sudoer {
+                return Err(DeploytixError::ValidationError(
+                    "user.lock_root needs user.sudoer: with root locked and no sudo, \
+                     nobody could administer the system"
+                        .to_string(),
+                ));
             }
+        } else if self.user.root_password.as_deref().unwrap_or("").is_empty() {
+            return Err(DeploytixError::ValidationError(
+                "root needs a password (user.root_password), or set user.lock_root".to_string(),
+            ));
         }
-        self.secrets_redacted = false;
         Ok(())
     }
 
@@ -1201,6 +1188,21 @@ impl DeploymentConfig {
         println!("\n👤 User Configuration\n");
         let username = prompt_input("Username", None)?;
         let password = prompt_password("User password", true)?;
+        let lock_root = !prompt_confirm(
+            "Give root a password? (No locks root; the system is administered through sudo)",
+            true,
+        )?;
+        let root_password = if lock_root {
+            None
+        } else if prompt_confirm("Use the same password for root?", false)? {
+            Some(password.clone())
+        } else {
+            Some(prompt_password("Root password", true)?)
+        };
+        let sudo_nopasswd = prompt_confirm(
+            "Let sudo run without asking for your password? (not recommended)",
+            false,
+        )?;
         // Network
         let backends = [
             NetworkBackend::Iwd,
@@ -1541,6 +1543,9 @@ impl DeploymentConfig {
                 password,
                 groups: default_groups(),
                 sudoer: true,
+                sudo_nopasswd,
+                root_password,
+                lock_root,
             },
             network: NetworkConfig {
                 backend,
@@ -1553,6 +1558,7 @@ impl DeploymentConfig {
                 display_manager,
             },
             secrets_redacted: false,
+            secret_sources: Default::default(),
             packages: PackagesConfig {
                 install_yay,
                 install_warp_terminal,
@@ -1621,6 +1627,9 @@ impl DeploymentConfig {
                 password: "changeme".to_string(),
                 groups: default_groups(),
                 sudoer: true,
+                sudo_nopasswd: false,
+                root_password: Some("changeme".to_string()),
+                lock_root: false,
             },
             network: NetworkConfig {
                 backend: NetworkBackend::Iwd,
@@ -1634,6 +1643,7 @@ impl DeploymentConfig {
             },
             packages: PackagesConfig::default(),
             secrets_redacted: false,
+            secret_sources: Default::default(),
         }
     }
 
@@ -1976,9 +1986,11 @@ impl DeploymentConfig {
                 ));
             }
             if let Some(pw) = &self.network.wifi_password {
-                if pw.len() < 8 || pw.len() > 63 {
+                if (pw.len() < 8 || pw.len() > 63) && !super::secrets::is_raw_psk(pw) {
                     return Err(DeploytixError::ValidationError(
-                        "wifi_password must be a WPA-PSK passphrase of 8-63 characters".to_string(),
+                        "wifi_password must be a WPA-PSK passphrase of 8-63 characters, \
+                         or a 64-hex-digit pre-shared key"
+                            .to_string(),
                     ));
                 }
             }
@@ -2532,6 +2544,22 @@ mod tests {
             );
         }
         config_with_secrets().validate_secrets().unwrap();
+    }
+
+    #[test]
+    fn root_needs_a_password_or_a_lock_with_sudo() {
+        let mut c = config_with_secrets();
+        c.user.root_password = None;
+        assert!(c.validate_secrets().is_err(), "root left with no password");
+
+        c.user.lock_root = true;
+        c.validate_secrets().unwrap();
+
+        c.user.sudoer = false;
+        assert!(
+            c.validate_secrets().is_err(),
+            "locked root and no sudo: nobody can administer"
+        );
     }
 
     #[test]

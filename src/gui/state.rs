@@ -178,12 +178,27 @@ impl Default for SystemState {
     }
 }
 
+/// How the root account is set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootMode {
+    /// Root gets a password of its own.
+    OwnPassword,
+    /// Root gets the user's password.
+    SameAsUser,
+    /// Root is locked; the system is administered through sudo.
+    Locked,
+}
+
 /// User account configuration state.
 pub struct UserState {
     pub username: String,
     pub password: String,
     pub password_confirm: String,
     pub sudoer: bool,
+    pub sudo_nopasswd: bool,
+    pub root_mode: RootMode,
+    pub root_password: String,
+    pub root_password_confirm: String,
 }
 
 impl Default for UserState {
@@ -193,6 +208,10 @@ impl Default for UserState {
             password: String::new(),
             password_confirm: String::new(),
             sudoer: true,
+            sudo_nopasswd: false,
+            root_mode: RootMode::OwnPassword,
+            root_password: String::new(),
+            root_password_confirm: String::new(),
         }
     }
 }

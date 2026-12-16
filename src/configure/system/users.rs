@@ -4,7 +4,7 @@ use crate::config::DeploymentConfig;
 use crate::utils::command::CommandRunner;
 use crate::utils::error::Result;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use tracing::{info, warn};
 
 /// Create user account
@@ -15,7 +15,7 @@ pub fn create_user(
 ) -> Result<()> {
     let username = &config.user.name;
     let password = &config.user.password;
-    let groups = &config.user.groups;
+    let groups = &effective_groups(&config.user);
 
     info!(
         "Creating user '{}' with groups [{}]",
@@ -28,6 +28,10 @@ pub fn create_user(
             "  [dry-run] Would create user {} with groups {:?}",
             username, groups,
         );
+        if config.user.sudoer {
+            configure_sudoers(cmd, install_root, config.user.sudo_nopasswd)?;
+        }
+        configure_root(cmd, config, install_root)?;
         return Ok(());
     }
 
@@ -48,8 +52,10 @@ pub fn create_user(
 
     // Configure sudoers if user should be sudoer
     if config.user.sudoer {
-        configure_sudoers(cmd, install_root)?;
+        configure_sudoers(cmd, install_root, config.user.sudo_nopasswd)?;
     }
+
+    configure_root(cmd, config, install_root)?;
 
     // Raise nofile ulimit so gamescope-session-plus can set ulimit -n 524288
     configure_ulimits(install_root)?;
@@ -203,69 +209,68 @@ fn configure_bashrc_path(install_root: &str, username: &str) -> Result<()> {
     Ok(())
 }
 
-/// Drop-in that grants the wheel group sudo. Behaviour is unchanged from the
-/// old in-place edit (NOPASSWD, as the original bash installer did); only the
-/// mechanism moved.
-const SUDOERS_DROPIN: &str = "/etc/sudoers.d/10-deploytix-wheel";
-const SUDOERS_WHEEL_RULE: &str = "%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n";
-
-/// Whether a sudoers file pulls in `/etc/sudoers.d` (`@includedir`, or the
-/// older `#includedir` spelling, which is a directive, not a comment).
-fn includes_sudoers_d(sudoers: &str) -> bool {
-    sudoers.lines().any(|l| {
-        let l = l.trim_start();
-        l.starts_with("@includedir /etc/sudoers.d") || l.starts_with("#includedir /etc/sudoers.d")
-    })
+/// Grant the wheel group sudo through a visudo-checked drop-in. sudo asks
+/// for the user's password unless the config opts into `sudo_nopasswd`.
+fn configure_sudoers(cmd: &CommandRunner, install_root: &str, nopasswd: bool) -> Result<()> {
+    use crate::utils::sudoers;
+    info!(
+        "Configuring sudo for the wheel group ({})",
+        if nopasswd {
+            "no password"
+        } else {
+            "asks for the password"
+        }
+    );
+    sudoers::write_dropin(
+        cmd,
+        install_root,
+        sudoers::WHEEL_DROPIN,
+        sudoers::wheel_rule(nopasswd),
+    )
 }
 
-/// Configure sudoers for the wheel group.
-///
-/// Writes a 0440 drop-in under `/etc/sudoers.d` and checks it with
-/// `visudo -cf` inside the target, removing it again if the check fails.
-/// `/etc/sudoers` itself is no longer rewritten: the old code read it with
-/// `unwrap_or_default`, so a read failure replaced it with an empty file, and
-/// nothing checked the result. A sudoers that does not include
-/// `/etc/sudoers.d` is an error rather than a silent no-op.
-fn configure_sudoers(cmd: &CommandRunner, install_root: &str) -> Result<()> {
-    use crate::utils::error::DeploytixError;
-    info!("Configuring sudoers for wheel group");
+/// The groups that make a user an administrator: `wheel` for sudo and polkit,
+/// `adm` for reading system logs.
+pub const ADMIN_GROUPS: &[&str] = &["wheel", "adm"];
 
-    if cmd.is_dry_run() {
-        println!(
-            "  [dry-run] Would write {} for the wheel group",
-            SUDOERS_DROPIN
-        );
-        return Ok(());
+/// The groups the user is created with: the configured ones, with the
+/// [`ADMIN_GROUPS`] added for a sudoer and taken out otherwise, so the
+/// "sudoer" switch decides admin rights rather than whatever the group list
+/// happened to contain.
+pub fn effective_groups(user: &crate::config::UserConfig) -> Vec<String> {
+    let mut groups: Vec<String> = user
+        .groups
+        .iter()
+        .filter(|g| !ADMIN_GROUPS.contains(&g.as_str()))
+        .cloned()
+        .collect();
+    if user.sudoer {
+        for (i, g) in ADMIN_GROUPS.iter().enumerate() {
+            groups.insert(i, g.to_string());
+        }
     }
+    groups
+}
 
-    let sudoers_path = format!("{}/etc/sudoers", install_root);
-    let content = fs::read_to_string(&sudoers_path).map_err(|e| {
-        DeploytixError::ConfigError(format!(
-            "cannot read {sudoers_path} to check that it includes /etc/sudoers.d: {e}"
-        ))
-    })?;
-    if !includes_sudoers_d(&content) {
-        return Err(DeploytixError::ConfigError(format!(
-            "{sudoers_path} does not include /etc/sudoers.d; not editing it in place. \
-             Add `@includedir /etc/sudoers.d` or grant wheel sudo by hand."
-        )));
+/// Root's account: locked when the config says `lock_root`, otherwise given
+/// its password.
+fn configure_root(
+    cmd: &CommandRunner,
+    config: &DeploymentConfig,
+    install_root: &str,
+) -> Result<()> {
+    if config.user.lock_root {
+        return lock_root_account(cmd, install_root);
     }
-
-    let dir = format!("{}/etc/sudoers.d", install_root);
-    fs::create_dir_all(&dir)?;
-    let dropin = format!("{}{}", install_root, SUDOERS_DROPIN);
-    crate::utils::secret::write_private(&dropin, SUDOERS_WHEEL_RULE)?;
-    fs::set_permissions(&dropin, fs::Permissions::from_mode(0o440))?;
-
-    if let Err(e) = cmd.run_in_chroot(install_root, &format!("visudo -cf {}", SUDOERS_DROPIN)) {
-        let _ = fs::remove_file(&dropin);
-        return Err(e);
+    match &config.user.root_password {
+        Some(pw) => set_root_password(cmd, pw, install_root),
+        None => Err(crate::utils::error::DeploytixError::ValidationError(
+            "root needs a password (user.root_password) unless user.lock_root is set".into(),
+        )),
     }
-    Ok(())
 }
 
 /// Set root password
-#[allow(dead_code)]
 pub fn set_root_password(cmd: &CommandRunner, password: &str, install_root: &str) -> Result<()> {
     info!("Setting root password");
 
@@ -280,7 +285,6 @@ pub fn set_root_password(cmd: &CommandRunner, password: &str, install_root: &str
 }
 
 /// Lock root account (disable root login)
-#[allow(dead_code)]
 pub fn lock_root_account(cmd: &CommandRunner, install_root: &str) -> Result<()> {
     info!("Locking root account");
 
@@ -298,14 +302,29 @@ pub fn lock_root_account(cmd: &CommandRunner, install_root: &str) -> Result<()> 
 mod tests {
     use super::*;
 
+    fn user(groups: &[&str], sudoer: bool) -> crate::config::UserConfig {
+        let mut u = DeploymentConfig::sample().user;
+        u.groups = groups.iter().map(|g| g.to_string()).collect();
+        u.sudoer = sudoer;
+        u
+    }
+
     #[test]
-    fn sudoers_includedir_detection() {
-        assert!(includes_sudoers_d(
-            "root ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n"
-        ));
-        assert!(includes_sudoers_d("#includedir /etc/sudoers.d\n"));
-        assert!(!includes_sudoers_d("## @includedir /etc/sudoers.d\n"));
-        assert!(!includes_sudoers_d(""));
+    fn sudoer_gets_admin_groups_others_lose_them() {
+        assert_eq!(
+            effective_groups(&user(&["video", "audio"], true)),
+            ["wheel", "adm", "video", "audio"]
+        );
+        // Listed but not a sudoer: the switch wins.
+        assert_eq!(
+            effective_groups(&user(&["wheel", "video", "adm"], false)),
+            ["video"]
+        );
+        // No duplicates when already listed.
+        assert_eq!(
+            effective_groups(&user(&["wheel", "video"], true)),
+            ["wheel", "adm", "video"]
+        );
     }
 
     #[test]

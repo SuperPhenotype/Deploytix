@@ -81,12 +81,16 @@ pub(crate) fn yay_install_chroot_reviewed(
     } else {
         format!("{} ", inv.extra_flags.join(" "))
     };
+    let user = inv.run_as_user.as_deref().unwrap_or(run_as_user);
     let cmd_str = format!(
         "sudo -u {} yay -S --noconfirm --needed {}{}",
-        inv.run_as_user.as_deref().unwrap_or(run_as_user),
+        user,
         extras,
         inv.packages.join(" ")
     );
+    // yay installs what it built with `sudo pacman`; sudo asks for a password
+    // by default now, and nobody is there to type it.
+    let _grant = crate::utils::sudoers::BuildGrant::new(cmd, install_root, user)?;
     cmd.run_in_chroot(install_root, &cmd_str).map(|_| ())
 }
 

@@ -209,11 +209,21 @@ pub(crate) fn build_in_target(
     build::ensure_build_root(cmd, target, build_user)?;
 
     let before = crate::immutable::history::query_packages(cmd, target);
+    // yay/paru install what they built with `sudo pacman`, unattended. The
+    // grant is gone again before the /boot guard below looks at the result.
+    let grant = if helper.runs_as_root() {
+        None
+    } else {
+        Some(crate::utils::sudoers::BuildGrant::new(
+            cmd, target, build_user,
+        )?)
+    };
     cmd.announce(&format!(
         "Building AUR packages with {helper}: {}. This can take a long time.",
         packages.join(", ")
     ));
     cmd.run_streaming_in_chroot(target, &build_cmd(helper, build_user, packages))?;
+    drop(grant);
     let after = crate::immutable::history::query_packages(cmd, target);
     let guarded = packages_to_guard(packages, &crate::immutable::history::diff(&before, &after));
 

@@ -14,4 +14,5 @@ pub mod secret;
 pub mod shell;
 pub mod signal;
 pub mod single_instance;
+pub mod sudoers;
 pub mod user;

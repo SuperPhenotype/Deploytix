@@ -539,6 +539,31 @@ impl RecoveryOverrides {
     }
 }
 
+/// Fill in the passwords a config leaves out (environment, prompt, this
+/// machine's saved Wi-Fi, or generated) so the install runs with or without
+/// someone at the keyboard. Generated ones are stored back in the config file,
+/// the only other place they will exist; if that fails they are still shown
+/// when the install finishes.
+fn fill_in_secrets(config: &mut DeploymentConfig, config_path: Option<&str>) -> Result<()> {
+    use deploytix::config::secrets;
+    let sources = config.resolve_missing_secrets()?;
+    if !sources.any_generated() {
+        return Ok(());
+    }
+    match config_path {
+        Some(path) => match secrets::write_back(std::path::Path::new(path), config) {
+            Ok(()) => info!("Generated the missing passwords and saved them to {}", path),
+            Err(e) => warn!(
+                "Generated the missing passwords but could not save them to {}: {}. \
+                 They are shown when the install finishes; keep them.",
+                path, e
+            ),
+        },
+        None => info!("Generated the missing passwords; they are shown when the install finishes"),
+    }
+    Ok(())
+}
+
 fn cmd_install(
     config_path: Option<String>,
     device: Option<String>,
@@ -553,9 +578,9 @@ fn cmd_install(
     }
 
     // Load or create configuration
-    let config = if let Some(path) = config_path {
+    let config = if let Some(path) = &config_path {
         info!("Loading configuration from {}", path);
-        DeploymentConfig::from_file(&path)?
+        DeploymentConfig::from_file(path)?
     } else {
         info!("Starting interactive configuration wizard");
         DeploymentConfig::from_wizard(device)?
@@ -563,8 +588,7 @@ fn cmd_install(
 
     let mut config = config;
     recovery.apply(&mut config);
-    // Ask for any password the config leaves out (only with a terminal).
-    config.prompt_for_missing_secrets()?;
+    fill_in_secrets(&mut config, config_path.as_deref())?;
 
     // Validate configuration
     config.validate()?;
@@ -950,7 +974,7 @@ fn cmd_rehearse(
     let op = match operation {
         None => {
             let mut config = DeploymentConfig::from_file(config_path)?;
-            config.prompt_for_missing_secrets()?;
+            fill_in_secrets(&mut config, Some(config_path))?;
             config.validate()?;
             deploytix::rehearsal::rehearsal_preflight(&config)?;
             eprintln!(

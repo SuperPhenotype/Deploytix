@@ -197,11 +197,18 @@ fn preseed_wifi_iwd(install_root: &str, ssid: &str, password: Option<&str>) -> R
         format!("={}", hex)
     };
 
+    // A 64-hex value is an already-derived pre-shared key (what another
+    // machine's saved network may hold), which iwd takes as PreSharedKey.
     let (extension, content) = match password {
         Some(psk) => (
             "psk",
             format!(
-                "[Security]\nPassphrase={}\n\n[Settings]\nAutoConnect=true\n",
+                "[Security]\n{}={}\n\n[Settings]\nAutoConnect=true\n",
+                if crate::config::secrets::is_raw_psk(psk) {
+                    "PreSharedKey"
+                } else {
+                    "Passphrase"
+                },
                 psk
             ),
         ),

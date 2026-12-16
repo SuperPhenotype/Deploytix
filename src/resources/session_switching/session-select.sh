@@ -86,9 +86,9 @@ else
     # Fork it detached: when greetd stops it kills this session and this
     # script, so the sequence has to run somewhere that survives the
     # teardown. sudo is on the outside so the detached process is already
-    # root and needs no TTY. Passwordless sudo is set up on every deploytix
-    # system (configure_sudoers uncomments the wheel NOPASSWD rule, and sudo
-    # itself comes in with base-devel), so this needs no guard.
+    # root and needs no TTY. The installer allows exactly this command line
+    # without a password (/etc/sudoers.d/20-deploytix-session-switch), so it
+    # works whether or not sudo asks for one elsewhere.
     _log "restarting greetd"
     sudo setsid /usr/bin/deploytix-restart-greetd </dev/null &>/dev/null &
 fi

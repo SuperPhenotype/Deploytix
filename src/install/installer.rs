@@ -817,6 +817,14 @@ impl Installer {
         );
         println!("\n✓ Installation completed successfully!");
         println!("  You can now reboot into your new Artix Linux system.");
+        let generated = crate::config::secrets::generated_summary(&self.config);
+        if !generated.is_empty() {
+            println!("\n  The config left these out, so deploytix generated them:");
+            for line in generated {
+                println!("{}", line);
+            }
+            println!("  Keep them: the encryption passphrase is the only way into the disk.");
+        }
 
         Ok(())
     }
@@ -1343,6 +1351,42 @@ impl Installer {
             return Ok(Credential::Passphrase(String::new()));
         }
 
+        // Before asking anyone: a reinstall from the same config usually
+        // encrypted the old home with this config's passphrase, and an
+        // unattended run may have been handed it in the environment. A
+        // generated passphrase is new by definition, so it is not tried.
+        use crate::config::secrets::{SecretSource, ENV_HOME_PASSWORD};
+        let mut candidates: Vec<(&str, String)> = Vec::new();
+        if self.config.secret_sources.encryption_password != Some(SecretSource::Generated) {
+            if let Some(pw) = &self.config.disk.encryption_password {
+                candidates.push(("the config's encryption passphrase", pw.clone()));
+            }
+        }
+        if let Some(pw) = std::env::var(ENV_HOME_PASSWORD)
+            .ok()
+            .filter(|v| !v.is_empty())
+        {
+            candidates.push((ENV_HOME_PASSWORD, pw));
+        }
+        for (label, pw) in candidates {
+            let credential = Credential::Passphrase(pw);
+            match verify_luks_credential(&self.cmd, node, &credential) {
+                Ok(()) => {
+                    info!("Opened the existing home container with {}", label);
+                    return Ok(credential);
+                }
+                Err(_) => info!("{} does not open {}", label, node),
+            }
+        }
+
+        use std::io::IsTerminal;
+        if !std::io::stderr().is_terminal() {
+            return Err(DeploytixError::ValidationError(format!(
+                "recovery.reuse_home: nothing opens {} and there is no terminal to ask on. \
+                 Set recovery.home_keyfile, or {} to its passphrase.",
+                node, ENV_HOME_PASSWORD
+            )));
+        }
         let passphrase = prompt_password(
             &format!("Passphrase for the existing home container ({})", node),
             false,
@@ -1684,7 +1728,20 @@ impl Installer {
     /// Install session switching scripts (gamescope ↔ desktop)
     fn install_session_switching(&self) -> Result<()> {
         info!("Installing session switching (gamescope ↔ desktop)");
-        configure::session_switching::setup_session_switching(&self.cmd, &self.config, INSTALL_ROOT)
+        configure::session_switching::setup_session_switching(
+            &self.cmd,
+            &self.config,
+            INSTALL_ROOT,
+        )?;
+        // Switching sessions restarts greetd from inside the session being
+        // ended, with no terminal for a password: allow exactly that command.
+        use crate::utils::sudoers;
+        sudoers::write_dropin(
+            &self.cmd,
+            INSTALL_ROOT,
+            sudoers::SESSION_SWITCH_DROPIN,
+            &sudoers::session_switch_rule(&self.config.user.name),
+        )
     }
 
     /// Install yay AUR helper from source

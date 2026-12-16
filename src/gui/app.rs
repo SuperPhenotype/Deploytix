@@ -111,6 +111,13 @@ impl DeploytixGui {
                 password: self.user.password.clone(),
                 groups: crate::config::default_groups(),
                 sudoer: self.user.sudoer,
+                sudo_nopasswd: self.user.sudoer && self.user.sudo_nopasswd,
+                root_password: match self.user.root_mode {
+                    super::state::RootMode::OwnPassword => Some(self.user.root_password.clone()),
+                    super::state::RootMode::SameAsUser => Some(self.user.password.clone()),
+                    super::state::RootMode::Locked => None,
+                },
+                lock_root: self.user.root_mode == super::state::RootMode::Locked,
             },
             network: NetworkConfig {
                 backend: self.packages.network_backend.clone(),
@@ -133,6 +140,7 @@ impl DeploytixGui {
                 display_manager: self.packages.display_manager,
             },
             secrets_redacted: false,
+            secret_sources: Default::default(),
             packages: PackagesConfig {
                 install_yay: self.packages.install_yay,
                 install_warp_terminal: self.packages.install_warp_terminal,
