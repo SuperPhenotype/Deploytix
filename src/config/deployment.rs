@@ -18,9 +18,10 @@ pub struct DeploymentConfig {
     /// Optional package collections (AUR helper, Wine, Gaming, GPU drivers)
     #[serde(default)]
     pub packages: PackagesConfig,
-    /// Set in configs written by [`DeploymentConfig::save_to`]: the
-    /// encryption password, user password and Wi-Fi passphrase were left
-    /// out, and `deploytix install -c` asks for them again.
+    /// Set in configs saved by builds that left the passwords out of saved
+    /// configs. Kept so those files still load: `deploytix install -c` asks
+    /// for the missing secrets (including the Wi-Fi passphrase) before
+    /// validating. Current builds keep the secrets and never set it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secrets_redacted: bool,
 }
@@ -234,7 +235,7 @@ pub struct SystemConfig {
 pub struct UserConfig {
     /// Username
     pub name: String,
-    /// User password. Left out of saved configs (see `secrets_redacted`).
+    /// User password.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password: String,
     /// Additional groups
@@ -915,33 +916,21 @@ impl DeploymentConfig {
         self.packages.immutable_root && self.disk.use_lvm_thin
     }
 
-    /// A copy with every secret removed: the LUKS passphrase, the user's
-    /// password and the Wi-Fi passphrase. `secrets_redacted` is set so a
-    /// later `install -c` knows to ask for them instead of failing
-    /// validation or, for Wi-Fi, silently treating the network as open.
-    pub fn redacted(&self) -> Self {
-        let mut c = self.clone();
-        let had_any = c.disk.encryption_password.is_some()
-            || !c.user.password.is_empty()
-            || c.network.wifi_password.is_some();
-        c.disk.encryption_password = None;
-        c.user.password.clear();
-        c.network.wifi_password = None;
-        c.secrets_redacted = c.secrets_redacted || had_any;
-        c
-    }
-
-    /// TOML for a saved config: the [`redacted`](Self::redacted) copy.
+    /// TOML for a saved config, secrets included.
+    ///
+    /// The passwords stay in so a saved config can be reused for an
+    /// unattended install. Deploytix never sends a config anywhere; the file
+    /// is written owner-only ([`save_to`](Self::save_to)), and who else gets
+    /// to read it is the owner's decision.
     pub fn to_saved_toml(&self) -> Result<String> {
-        Ok(toml::to_string_pretty(&self.redacted())?)
+        Ok(toml::to_string_pretty(self)?)
     }
 
     /// Write the config to `path` for later re-runs, creating any missing
     /// parent directories.
     ///
-    /// Secrets are never written: the file is the [`redacted`](Self::redacted)
-    /// copy, and it is still created owner-only (0600) because it names the
-    /// disk, the user and the network.
+    /// The file holds the passwords, so it is created owner-only (0600)
+    /// from the start, never world-readable even briefly.
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -957,14 +946,41 @@ impl DeploymentConfig {
         self.disk.encryption && self.disk.filesystem == Filesystem::Zfs
     }
 
-    /// For a config loaded from a file that [`save_to`](Self::save_to)
-    /// wrote, ask for the secrets it left out. Does nothing for a config
-    /// that was not redacted.
-    pub fn prompt_for_redacted_secrets(&mut self) -> Result<()> {
-        if !self.secrets_redacted {
+    /// The passwords an install cannot run without. `install -c` asks for a
+    /// missing one first ([`prompt_for_missing_secrets`](Self::prompt_for_missing_secrets),
+    /// only with a terminal), so reaching here without one is an error.
+    fn validate_secrets(&self) -> Result<()> {
+        if self.user.password.is_empty() {
+            return Err(DeploytixError::ValidationError(
+                "Password cannot be empty".to_string(),
+            ));
+        }
+        if self.disk.encryption && self.disk.encryption_password.is_none() {
+            return Err(DeploytixError::ValidationError(
+                "Encryption password required when encryption is enabled".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ask for the secrets a config file leaves out, so a config without
+    /// passwords still installs instead of failing validation.
+    ///
+    /// The LUKS passphrase and the user's password are asked for whenever
+    /// they are missing. The Wi-Fi passphrase only for a config marked
+    /// `secrets_redacted`: otherwise an SSID without one is an open network.
+    /// Without a terminal nothing is asked, and [`validate`](Self::validate)
+    /// names what is missing, so an unattended run fails instead of hanging.
+    pub fn prompt_for_missing_secrets(&mut self) -> Result<()> {
+        use std::io::IsTerminal;
+        let missing_luks = self.disk.encryption && self.disk.encryption_password.is_none();
+        let missing_user = self.user.password.is_empty();
+        if !(missing_luks || missing_user || self.secrets_redacted)
+            || !std::io::stdin().is_terminal()
+        {
             return Ok(());
         }
-        println!("This config was saved without its passwords; enter them again.");
+        println!("This config does not include every password; enter the missing ones.");
         if self.disk.encryption && self.disk.encryption_password.is_none() {
             self.disk.encryption_password = Some(prompt_password("Encryption password", true)?);
         }
@@ -972,7 +988,7 @@ impl DeploymentConfig {
             self.user.password =
                 prompt_password(&format!("Password for user {}", self.user.name), true)?;
         }
-        if let Some(ssid) = self.network.wifi_ssid.clone() {
+        if let (true, Some(ssid)) = (self.secrets_redacted, self.network.wifi_ssid.clone()) {
             if self.network.wifi_password.is_none() {
                 let psk =
                     dialoguer::Password::with_theme(&dialoguer::theme::ColorfulTheme::default())
@@ -1757,21 +1773,7 @@ impl DeploymentConfig {
             )));
         }
 
-        // Validate password. A saved (redacted) config has none on purpose;
-        // `install -c` prompts for it before validating again.
-        if self.user.password.is_empty() && !self.secrets_redacted {
-            return Err(DeploytixError::ValidationError(
-                "Password cannot be empty".to_string(),
-            ));
-        }
-
-        // Validate encryption password if encryption enabled
-        if self.disk.encryption && self.disk.encryption_password.is_none() && !self.secrets_redacted
-        {
-            return Err(DeploytixError::ValidationError(
-                "Encryption password required when encryption is enabled".to_string(),
-            ));
-        }
+        self.validate_secrets()?;
 
         // Subvolumes require btrfs filesystem (ZFS uses datasets, not subvolumes)
         if self.disk.use_subvolumes && self.disk.filesystem != Filesystem::Btrfs {
@@ -2481,7 +2483,7 @@ mod tests {
         );
     }
 
-    // ── Saved configs never hold secrets (C-2) ───────────────────────────
+    // ── Saved configs keep their secrets, owner-only ─────────────────────
 
     fn config_with_secrets() -> DeploymentConfig {
         let mut c = DeploymentConfig::sample();
@@ -2494,28 +2496,42 @@ mod tests {
     }
 
     #[test]
-    fn saved_toml_contains_no_secrets() {
+    fn saved_config_round_trips_with_its_secrets() {
         let text = config_with_secrets().to_saved_toml().unwrap();
-        for secret in ["luks-secret", "user-secret", "wifi-secret"] {
-            assert!(!text.contains(secret), "{secret} leaked into:\n{text}");
-        }
-        assert!(text.contains("secrets_redacted = true"));
+        assert!(!text.contains("secrets_redacted"));
+        let back: DeploymentConfig = toml::from_str(&text).unwrap();
+        assert!(!back.secrets_redacted);
+        assert_eq!(
+            back.disk.encryption_password.as_deref(),
+            Some("luks-secret")
+        );
+        assert_eq!(back.user.password, "user-secret");
+        assert_eq!(back.network.wifi_password.as_deref(), Some("wifi-secret"));
     }
 
     #[test]
-    fn saved_config_round_trips_and_validates() {
-        let text = config_with_secrets().to_saved_toml().unwrap();
-        let back: DeploymentConfig = toml::from_str(&text).unwrap();
-        assert!(back.secrets_redacted);
-        assert!(back.user.password.is_empty());
-        assert!(back.disk.encryption_password.is_none());
-        // `validate` does not reject it for the missing passwords;
-        // `install -c` asks for them first. (The sample's /dev/sda may not
-        // exist on the test host, which validate checks earlier.)
-        match back.validate() {
-            Ok(()) | Err(DeploytixError::DeviceNotFound(_)) => {}
-            Err(e) => panic!("redacted config rejected: {e}"),
+    fn config_missing_a_password_fails_validation() {
+        // Unattended (no terminal) nothing is prompted for, so validate must
+        // name the missing secret rather than install without it -- also for
+        // a file saved by a build that redacted secrets.
+        for redacted in [false, true] {
+            let mut c = config_with_secrets();
+            c.secrets_redacted = redacted;
+            c.user.password.clear();
+            assert!(
+                c.validate_secrets().is_err(),
+                "empty user password accepted"
+            );
+
+            let mut c = config_with_secrets();
+            c.secrets_redacted = redacted;
+            c.disk.encryption_password = None;
+            assert!(
+                c.validate_secrets().is_err(),
+                "missing LUKS passphrase accepted"
+            );
         }
+        config_with_secrets().validate_secrets().unwrap();
     }
 
     #[test]
@@ -2526,7 +2542,7 @@ mod tests {
         config_with_secrets().save_to(&path).unwrap();
         let meta = std::fs::metadata(&path).unwrap();
         assert_eq!(meta.mode() & 0o777, 0o600);
-        assert!(!std::fs::read_to_string(&path)
+        assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("user-secret"));
         let _ = std::fs::remove_dir_all(dir);

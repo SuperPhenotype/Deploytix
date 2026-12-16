@@ -179,8 +179,8 @@ impl DeploytixGui {
 
     fn save_config(&mut self) {
         let config = self.build_config();
-        // Secrets are left out of saved configs and the file is owner-only;
-        // `deploytix install -c` asks for the passwords again.
+        // The saved config keeps its passwords, so it can be reused for an
+        // unattended install; the file is created owner-only (0600).
         match config.to_saved_toml() {
             Ok(content) => {
                 match crate::utils::secret::write_private(&self.install.save_config_path, &content)

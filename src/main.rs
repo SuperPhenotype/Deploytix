@@ -563,8 +563,8 @@ fn cmd_install(
 
     let mut config = config;
     recovery.apply(&mut config);
-    // A config written by "save config" has its passwords removed.
-    config.prompt_for_redacted_secrets()?;
+    // Ask for any password the config leaves out (only with a terminal).
+    config.prompt_for_missing_secrets()?;
 
     // Validate configuration
     config.validate()?;
@@ -950,7 +950,7 @@ fn cmd_rehearse(
     let op = match operation {
         None => {
             let mut config = DeploymentConfig::from_file(config_path)?;
-            config.prompt_for_redacted_secrets()?;
+            config.prompt_for_missing_secrets()?;
             config.validate()?;
             deploytix::rehearsal::rehearsal_preflight(&config)?;
             eprintln!(
