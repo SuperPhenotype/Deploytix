@@ -423,6 +423,7 @@ fn main() -> Result<()> {
                     reuse_home,
                     home_keyfile,
                 },
+                cli.dry_run,
             )?;
         }
         Some(Commands::ListDisks { all }) => {
@@ -506,6 +507,7 @@ fn main() -> Result<()> {
                     reuse_home: false,
                     home_keyfile: None,
                 },
+                cli.dry_run,
             )?;
         }
     }
@@ -569,6 +571,7 @@ fn cmd_install(
     device: Option<String>,
     interactive: bool,
     recovery: RecoveryOverrides,
+    dry_run: bool,
 ) -> Result<()> {
     use install::Installer;
 
@@ -595,7 +598,9 @@ fn cmd_install(
     print_config_warnings(&config);
 
     // Run installation
-    let mut installer = Installer::new(config, false);
+    // `-n` used to stop here: this was hardcoded to `false`, so
+    // `deploytix -n install` ran a real install.
+    let mut installer = Installer::new(config, dry_run);
     if interactive {
         use std::sync::Arc;
         let policy = Arc::new(deploytix::utils::cli_policy::CliInteractivePolicy::new());
