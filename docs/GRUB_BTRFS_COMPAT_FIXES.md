@@ -223,7 +223,14 @@ next regeneration rather than being baked in at install:
 
 ```
 search --no-floppy --fs-uuid --set=deploytix_esp <uuid>
+export deploytix_esp
 ```
+
+The `export` is required: the stub reads the variable inside a `submenu` body,
+and GRUB passes only exported variables into it. Without it the submenu shows
+but selecting it returns to the main menu. Installs made before this was added
+get the corrected script on their next update or rollback
+(`refresh_esp_locator_script()`, called by `activate_target()`).
 
 It is never fatal: with no UUID it emits `set deploytix_esp=memdisk`, the
 stub's existence test fails cleanly, and the submenu is simply absent.

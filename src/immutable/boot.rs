@@ -19,10 +19,11 @@
 //! cannot simply be edited in place.
 
 use crate::configure::bootloader::REINSTALL_GRUB_PATH;
+use crate::configure::grub_btrfs::{refresh_esp_locator_script, ESP_LOCATOR_REL};
 use crate::immutable::snapshot::{self, ImmutableDevices, SubvolSet};
 use crate::utils::command::CommandRunner;
 use crate::utils::error::Result;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Where grub.cfg lives / is regenerated.
 pub const GRUB_CFG: &str = "/boot/grub/grub.cfg";
@@ -201,6 +202,13 @@ pub fn activate_target(
                 &set_pointer_sed(&format!("{GRUB_CHROOT}/etc/default/grub"), root_subvol),
             ],
         )?;
+        if !cmd.is_dry_run() {
+            match refresh_esp_locator_script(GRUB_CHROOT) {
+                Ok(true) => info!("[immutable] Updated /{} in the target set", ESP_LOCATOR_REL),
+                Ok(false) => {}
+                Err(e) => warn!("[immutable] Could not update /{}: {}", ESP_LOCATOR_REL, e),
+            }
+        }
         cmd.run_in_chroot(GRUB_CHROOT, &regenerate_grub_cmd())?;
         Ok(())
     })();
@@ -214,6 +222,21 @@ pub fn activate_target(
         let _ = cmd.run("sh", &["-c", &sync_live_pointer_cmd(root_subvol)]);
     }
     result
+}
+
+/// Rewrites only the snapshot list (`grub-btrfs.cfg`), as grub-btrfsd does.
+/// The list is a separate file GRUB reads at boot, so the signed image does not
+/// need rebuilding. A no-op on a system without grub-btrfs.
+const REFRESH_SNAPSHOT_MENU: &str =
+    "g=/etc/grub.d/41_snapshots-btrfs; if [ -x $g ]; then $g >/dev/null; fi";
+
+/// Rebuild GRUB's list of snapshots after sets were deleted.
+///
+/// [`activate_target`] generates the list before old sets are pruned, and
+/// grub-btrfsd only watches `/.snapshots`, so without this the menu keeps
+/// offering sets that no longer exist.
+pub fn refresh_snapshot_menu(cmd: &CommandRunner) -> Result<()> {
+    cmd.run("sh", &["-c", REFRESH_SNAPSHOT_MENU]).map(|_| ())
 }
 
 /// The boot target currently selected for the next boot.
@@ -326,6 +349,12 @@ mod tests {
         assert!(s.contains("s|rootflags=subvol=[^ \"]*|rootflags=subvol=@deploytix-sets/9/root|"));
         assert_valid_shell(&s);
         assert_valid_shell(&unmount_grub_chroot_cmd());
+    }
+
+    #[test]
+    fn snapshot_menu_refresh_is_valid_shell_and_dry_run_safe() {
+        assert_valid_shell(REFRESH_SNAPSHOT_MENU);
+        refresh_snapshot_menu(&CommandRunner::new(true)).unwrap();
     }
 
     #[test]

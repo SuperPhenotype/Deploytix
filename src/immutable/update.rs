@@ -476,13 +476,15 @@ pub(crate) fn sets_to_prune(
 /// Leftovers of a create or delete that failed part-way go too, whatever
 /// `keep` is: they are not sets, and listing them on every prune is what
 /// retries a delete that failed.
+///
+/// Returns how many were deleted.
 pub(crate) fn prune_sets(
     cmd: &CommandRunner,
     devices: &ImmutableDevices,
     keep: usize,
     running: &str,
     keep_id: &str,
-) -> Result<()> {
+) -> Result<usize> {
     let sets = snapshot::list_sets(cmd, &devices.root_fs)?;
     let mut doomed = sets_to_prune(&sets, keep, running, keep_id);
     match snapshot::list_leftovers(cmd, devices) {
@@ -493,12 +495,14 @@ pub(crate) fn prune_sets(
         ),
         Err(e) => warn!("[immutable] Could not list leftover sets: {}", e),
     }
+    let mut deleted = 0;
     for id in doomed {
-        if let Err(e) = snapshot::delete_set(cmd, devices, &id) {
-            warn!("[immutable] Failed to prune set {}: {}", id, e);
+        match snapshot::delete_set(cmd, devices, &id) {
+            Ok(()) => deleted += 1,
+            Err(e) => warn!("[immutable] Failed to prune set {}: {}", id, e),
         }
     }
-    Ok(())
+    Ok(deleted)
 }
 
 /// Run one transaction against a fresh snapshot set, and activate it if it
@@ -701,8 +705,18 @@ where
     // `running` was captured before the activation: reading the boot pointer
     // now would return the set just staged, leaving the actually-booted set
     // unprotected and eligible for deletion.
-    if let Err(e) = prune_sets(cmd, &devices, opts.keep_sets, &running, &id) {
-        warn!("[immutable] Could not prune old sets: {}", e);
+    match prune_sets(cmd, &devices, opts.keep_sets, &running, &id) {
+        Ok(0) => {}
+        // The activation above listed the sets just deleted in the GRUB menu.
+        Ok(_) => {
+            if let Err(e) = boot::refresh_snapshot_menu(cmd) {
+                warn!(
+                    "[immutable] Could not refresh the GRUB snapshot list: {}",
+                    e
+                );
+            }
+        }
+        Err(e) => warn!("[immutable] Could not prune old sets: {}", e),
     }
     if composing {
         info!(

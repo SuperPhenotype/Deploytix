@@ -410,6 +410,10 @@ GRUB_BTRFS_MKCONFIG={mkconfig}
 /// Emitted into grub.cfg ahead of the grub-btrfs stub (lexical order). The
 /// UUID is probed at generation time rather than baked in at install, so a
 /// reformatted ESP is picked up by the next regeneration.
+///
+/// The variable must be **exported**: the stub reads it inside a `submenu`
+/// body, which GRUB runs in a new context holding only exported variables.
+/// Without it the submenu is shown but selecting it does nothing.
 pub fn esp_locator_script() -> String {
     format!(
         r#"#!/bin/sh
@@ -437,15 +441,38 @@ fi
 
 if [ -z "${{esp_uuid}}" ]; then
     echo "deploytix: cannot determine the ESP filesystem UUID; the snapshot submenu will be unavailable" >&2
-    printf 'set {var}=memdisk\n'
+    printf 'set {var}=memdisk\nexport {var}\n'
     exit 0
 fi
 
 printf 'search --no-floppy --fs-uuid --set={var} %s\n' "${{esp_uuid}}"
+# GRUB passes only exported variables into a submenu body, where the stub
+# reads this one.
+printf 'export {var}\n'
 "#,
         var = ESP_GRUB_VAR,
         esp_mount = "/boot/efi",
     )
+}
+
+/// Bring an already installed locator under `install_root` up to date.
+///
+/// The generator is written once, at install, and every snapshot set carries
+/// its own copy in `@etc`, so a fix to it has to be applied to the set being
+/// activated. Does nothing on systems without a locator (non-standalone GRUB).
+/// Returns whether the file was rewritten.
+pub fn refresh_esp_locator_script(install_root: &str) -> std::io::Result<bool> {
+    let path = format!("{}/{}", install_root, ESP_LOCATOR_REL);
+    match fs::read_to_string(&path) {
+        Ok(current) if current != esp_locator_script() => {
+            // Writing in place keeps the file's executable mode.
+            fs::write(&path, esp_locator_script())?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Install [`esp_locator_script`] under `install_root` (executable, like
@@ -877,6 +904,60 @@ mod tests {
         assert_eq!(mode & 0o111, 0o111, "grub.d generators must be executable");
         assert_valid_script("sh", &locator);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn esp_locator_exports_its_variable() {
+        // Run the generator with a stub grub-probe, for both outcomes: the
+        // variable has to be exported or the submenu body cannot see it.
+        let root = temp_root("esp_export");
+        fs::create_dir_all(&root).unwrap();
+        let script = format!("{root}/locator");
+        fs::write(&script, esp_locator_script()).unwrap();
+        let run = |probe: &str| {
+            let out = std::process::Command::new("/bin/sh")
+                .arg(&script)
+                .env("grub_probe", probe)
+                // No PATH: the findmnt fallback must not find a real ESP.
+                .env("PATH", "")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let stub = format!("{root}/probe");
+        fs::write(&stub, "#!/bin/sh\necho ABCD-1234\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            run(&stub),
+            "search --no-floppy --fs-uuid --set=deploytix_esp ABCD-1234\nexport deploytix_esp\n"
+        );
+        assert_eq!(
+            run("false"),
+            "set deploytix_esp=memdisk\nexport deploytix_esp\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_outdated_locator_is_refreshed_in_place() {
+        let root = temp_root("esp_refresh");
+        // No locator (non-standalone GRUB): nothing is created.
+        assert!(!refresh_esp_locator_script(&root).unwrap());
+        let path = format!("{root}/{ESP_LOCATOR_REL}");
+        assert!(!std::path::Path::new(&path).exists());
+
+        write_esp_locator_script(&root).unwrap();
+        assert!(!refresh_esp_locator_script(&root).unwrap());
+
+        let old = esp_locator_script().replace("printf 'export deploytix_esp\\n'\n", "");
+        assert_ne!(old, esp_locator_script());
+        fs::write(&path, old).unwrap();
+        assert!(refresh_esp_locator_script(&root).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), esp_locator_script());
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0o111);
         let _ = fs::remove_dir_all(&root);
     }
 
