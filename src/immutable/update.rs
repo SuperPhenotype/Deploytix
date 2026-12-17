@@ -29,7 +29,9 @@
 //!    via `artix-chroot`.
 //! 4. On success, point the default boot entry at the new set and regenerate
 //!    grub.cfg; the change takes effect on the next reboot. On failure, delete
-//!    the half-built set and leave the running system untouched.
+//!    the half-built set, put back what the transaction changed in the shared
+//!    `/opt` and `/srv` ([`crate::immutable::shared_files`]), and leave the
+//!    running system untouched.
 //!
 //! Old sets are pruned to [`UpdateOptions::keep_sets`], never removing the
 //! running set or the one just built.
@@ -46,6 +48,7 @@
 //! inside `@usr` and is bound back onto `/var/lib/pacman`; see
 //! [`crate::immutable::pacman_db`].
 
+use crate::immutable::shared_files::{self, SharedFiles};
 use crate::immutable::snapshot::{self, ImmutableDevices};
 use crate::immutable::{boot, detect_devices, etc, history, pacman_db};
 use crate::utils::command::CommandRunner;
@@ -514,7 +517,8 @@ pub(crate) fn prune_sets(
 /// 3. run `body`, which does the actual work and reports what it changed;
 /// 4. on success point the boot pointer at the new set, regenerate grub.cfg in
 ///    a scratch chroot, and prune old sets; on failure delete the half-built
-///    set so the running system is untouched.
+///    set and undo its changes to the shared `/opt` and `/srv`, so the running
+///    system is untouched.
 ///
 /// `body` is given the mounted chroot target and the set id, and returns what
 /// it changed for the history record. Returning `Err` throws the set away.
@@ -587,6 +591,7 @@ where
     let started_at = history::now_secs();
     let start = std::time::Instant::now();
 
+    let mut shared = None;
     let result = (|| -> Result<history::PackageChanges> {
         cmd.run("sh", &["-c", &mount_set_cmd(&devices, &id)])?;
         let target = target_dir(&id);
@@ -597,7 +602,13 @@ where
         // the way), so what this transaction records rolls back with what it
         // installs. Must run after the /var rbind above, which is what the
         // bind covers, and before pacman writes a single entry.
-        pacman_db::ensure_in_target(cmd, &target)?;
+        let own_db = pacman_db::ensure_in_target(cmd, &target)?;
+        // /opt & co. are shared, not part of the set, so they need undoing
+        // separately. Only with a database of the set's own: the shared one
+        // keeps what a failed transaction wrote, and the files must match it.
+        if own_db && !cmd.is_dry_run() {
+            shared = SharedFiles::save(&target);
+        }
         let changes = body(cmd, &target, &id)?;
         // Any of the bodies can reinstall `hhd-git` (`--aur`, `deploytix aur`,
         // a local package), which reverts deploytix's patches to it — and on
@@ -606,6 +617,14 @@ where
         crate::install::packages::reapply_hhd_patches(cmd, &target);
         Ok(changes)
     })();
+
+    // What the set's packages own in the shared paths, read while its database
+    // is mounted, in case the set is discarded below.
+    let owned_after = shared.as_ref().and_then(|_| {
+        shared_files::owned_in(&target_dir(&id))
+            .inspect_err(|e| warn!("[immutable] Could not read set {}'s packages: {}", id, e))
+            .ok()
+    });
 
     // Always release the chroot mounts and clear the package staging dir —
     // after stopping anything the transaction left running in there, which
@@ -644,7 +663,13 @@ where
         } else {
             warn!("[immutable] Transaction failed; discarding set {}", id);
             let _ = snapshot::delete_set(cmd, &devices, &id);
+            if let Some(shared) = shared.take() {
+                shared.restore(owned_after.as_ref());
+            }
         }
+    }
+    if let Some(shared) = shared {
+        shared.forget();
     }
 
     // Best-effort history entry with the real outcome, written after

@@ -392,6 +392,12 @@ bypasses it.
   to a kernel *removed* with `deploytix remove`: its images are gone from
   `/boot` for every set, and every set boots whichever kernel remains. That is
   why the last kernel cannot be removed.
+- **`/opt` and `/srv` are shared by all sets.** An update changes them at once,
+  not at the reboot, and a rollback does not change them back. A *failed*
+  update is undone there: the files packages own are hard-linked to
+  `/var/lib/deploytix/shared-files` first and put back when the set is
+  discarded. Files no package owns are never touched. An update that is killed
+  outright (power loss) is not undone.
 - **`/` is read-only, and writes to it fail.** There is no overlay catching
   stray writes to paths outside `/tmp` (disk-backed `@tmp`), `/etc`, `/var`,
   `/home`, `/root`, `/opt`, `/srv`. `/mnt` and `/media` in particular are
@@ -434,6 +440,7 @@ bypasses it.
 | Legacy-fstab repair (`sanitize_fstab`) | `src/immutable/etc.rs` |
 | Read-only mounts + marker resolution in initramfs | `src/configure/system/hooks.rs` |
 | Writable-path bind sources (`/var/roothome`, `/var/opt`, `/var/srv`) | `src/immutable/mod.rs` |
+| Undoing a failed update in the shared `/opt` and `/srv` | `src/immutable/shared_files.rs` |
 | Disk-backed `/tmp` (`@tmp` + tmpfiles drop-in) | `src/immutable/tmp.rs`, `docs/TMP_DISK_BACKED.md` |
 | grub-btrfs config, ESP snapshot list, install-time regeneration | `src/configure/boot/grub_btrfs.rs` |
 | CLI subcommands | `src/main.rs` |

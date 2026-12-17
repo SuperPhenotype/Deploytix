@@ -39,6 +39,7 @@ pub mod lvm_ab;
 pub mod pacman_db;
 pub mod remove;
 pub mod rollback;
+pub mod shared_files;
 pub mod snapshot;
 pub mod tmp;
 pub mod update;
