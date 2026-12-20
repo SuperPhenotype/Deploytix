@@ -490,6 +490,7 @@ pub fn run_update(
         // running slot's /usr is a read-only verity image the helper cannot
         // write — so they go back in here, before the slot is sealed.
         crate::install::packages::reapply_hhd_patches(cmd, &t);
+        crate::configure::card_reader::refresh(cmd, &t);
         crate::immutable::rebuild_initramfs(cmd, &t)?;
         Ok(history::diff(&before, &after))
     })();

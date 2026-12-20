@@ -619,6 +619,9 @@ where
         // this read-only system the set being built is the only place they can
         // be put back.
         crate::install::packages::reapply_hhd_patches(cmd, &target);
+        // Installs that predate a deploytix-written file get it here: the set
+        // being built is the only writable copy of /etc that boots next.
+        crate::configure::card_reader::refresh(cmd, &target);
         Ok(changes)
     })();
 

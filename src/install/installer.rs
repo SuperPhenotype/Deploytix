@@ -187,6 +187,7 @@ enum StepKind {
     SysctlGaming,
     SysctlNetwork,
     HandheldQuirks,
+    CardReaderPower,
     Hhd,
     DeckyLoader,
     Evdevhook2,
@@ -586,6 +587,12 @@ impl Installer {
             1,
         ));
 
+        steps.push(step(
+            StepKind::CardReaderPower,
+            "Applying SD card reader power settings...",
+            1,
+        ));
+
         if cfg.packages.install_hhd {
             steps.push(step(
                 StepKind::Hhd,
@@ -726,6 +733,8 @@ impl Installer {
             StepKind::HandheldQuirks => {
                 configure::handheld_quirks::install(&self.cmd, &self.config, INSTALL_ROOT)
             }
+
+            StepKind::CardReaderPower => configure::card_reader::install(&self.cmd, INSTALL_ROOT),
 
             StepKind::Hhd => {
                 self.install_hhd()?;
@@ -3236,6 +3245,7 @@ mod tests {
                 StepKind::Desktop,
                 StepKind::Autostart,
                 StepKind::HandheldQuirks,
+                StepKind::CardReaderPower,
                 StepKind::Extras,
                 StepKind::Finalize,
             ]

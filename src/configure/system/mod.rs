@@ -1,6 +1,7 @@
 //! Turning an installed base system into a usable one: identity, accounts,
 //! networking, services, swap, and the initramfs that boots it.
 
+pub mod card_reader;
 pub mod hooks;
 pub mod locale;
 pub mod mkinitcpio;
