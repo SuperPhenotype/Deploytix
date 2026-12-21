@@ -432,27 +432,104 @@ pub fn scan_and_activate(cmd: &CommandRunner, vg_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The names of the volume groups that already exist on this host.
+/// Every physical volume LVM can see on this host, with its volume group
+/// (`None` for a PV in no VG). Device paths are canonical (`/dev/dm-3`, not
+/// `/dev/mapper/Crypt-LVM`), so they compare equal to [`devices_on`].
 ///
-/// Empty when LVM is not installed: then there are none to collide with.
-pub fn host_volume_groups() -> Vec<String> {
-    std::process::Command::new("vgs")
-        .args(["--noheadings", "-o", "vg_name"])
+/// Empty when LVM is not installed: then there are no VGs to collide with.
+pub fn host_physical_volumes() -> Vec<(String, Option<String>)> {
+    std::process::Command::new("pvs")
+        .args(["--noheadings", "--separator", "|", "-o", "pv_name,vg_name"])
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| parse_vg_names(&String::from_utf8_lossy(&o.stdout)))
+        .map(|o| {
+            parse_pvs(&String::from_utf8_lossy(&o.stdout))
+                .into_iter()
+                .map(|(pv, vg)| (canonical_device(&pv), vg))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
-/// Parse `vgs --noheadings -o vg_name` output.
-fn parse_vg_names(output: &str) -> Vec<String> {
+/// Parse `pvs --noheadings --separator '|' -o pv_name,vg_name` output.
+fn parse_pvs(output: &str) -> Vec<(String, Option<String>)> {
     output
         .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
+        .filter_map(|line| {
+            let mut fields = line.trim().splitn(2, '|');
+            let pv = fields.next()?.trim();
+            if pv.is_empty() {
+                return None;
+            }
+            let vg = fields.next().map(str::trim).filter(|v| !v.is_empty());
+            Some((pv.to_string(), vg.map(str::to_string)))
+        })
         .collect()
+}
+
+/// `device`, its partitions, and everything stacked on them (dm-crypt
+/// mappings, LVs), as canonical paths. `lsblk` walks the holders, so a PV
+/// inside an opened LUKS container on the disk is included.
+pub fn devices_on(device: &str) -> std::collections::HashSet<String> {
+    std::process::Command::new("lsblk")
+        .args(["-lnpo", "NAME", device])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(canonical_device)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn canonical_device(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string())
+}
+
+/// Which volume groups live where, relative to the disk being installed to.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct VgPlacement {
+    /// Every PV is on the target disk: the VG is about to be wiped with it.
+    pub on_target: Vec<String>,
+    /// At least one PV is on another disk: the VG belongs to the host (or
+    /// another attached disk) and must not be touched or shadowed.
+    pub elsewhere: Vec<String>,
+}
+
+/// Sort the VGs `pvs` reported by whether they live entirely on the target.
+///
+/// `vgs` alone cannot tell these apart: it lists the VG a previous Deploytix
+/// install left on the target disk exactly like a host VG, so re-deploying
+/// that disk was refused as a name clash.
+pub fn place_volume_groups(
+    pvs: &[(String, Option<String>)],
+    target_devices: &std::collections::HashSet<String>,
+) -> VgPlacement {
+    let mut vgs: Vec<&str> = pvs.iter().filter_map(|(_, vg)| vg.as_deref()).collect();
+    vgs.sort_unstable();
+    vgs.dedup();
+
+    let mut placement = VgPlacement::default();
+    for vg in vgs {
+        let all_on_target = pvs
+            .iter()
+            .filter(|(_, v)| v.as_deref() == Some(vg))
+            .all(|(pv, _)| target_devices.contains(pv));
+        if all_on_target {
+            placement.on_target.push(vg.to_string());
+        } else {
+            placement.elsewhere.push(vg.to_string());
+        }
+    }
+    placement
 }
 
 /// Get thin pool usage information
@@ -499,9 +576,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_vg_names_reads_vgs_output() {
-        assert_eq!(parse_vg_names("  vg0\n  data \n\n"), vec!["vg0", "data"]);
-        assert!(parse_vg_names("").is_empty());
+    fn parse_pvs_reads_pv_and_vg() {
+        let out = "  /dev/sdz3|vg0\n  /dev/nvme0n1p2|\n  /dev/dm-4|data \n\n";
+        assert_eq!(
+            parse_pvs(out),
+            vec![
+                ("/dev/sdz3".to_string(), Some("vg0".to_string())),
+                ("/dev/nvme0n1p2".to_string(), None),
+                ("/dev/dm-4".to_string(), Some("data".to_string())),
+            ]
+        );
+        assert!(parse_pvs("").is_empty());
+    }
+
+    fn set(devs: &[&str]) -> std::collections::HashSet<String> {
+        devs.iter().map(|d| d.to_string()).collect()
+    }
+
+    /// The regression: a VG left on the target disk by an earlier install
+    /// was treated like a host VG and the re-deploy was refused.
+    #[test]
+    fn a_vg_entirely_on_the_target_is_not_a_clash() {
+        let pvs = vec![
+            ("/dev/sdz3".to_string(), Some("vg0".to_string())),
+            ("/dev/nvme0n1p3".to_string(), Some("host".to_string())),
+        ];
+        let target = set(&["/dev/sdz", "/dev/sdz1", "/dev/sdz2", "/dev/sdz3"]);
+        let placed = place_volume_groups(&pvs, &target);
+        assert_eq!(placed.on_target, vec!["vg0"]);
+        assert_eq!(placed.elsewhere, vec!["host"]);
+    }
+
+    /// A PV inside an opened LUKS container on the target counts as on it.
+    #[test]
+    fn a_pv_inside_an_open_container_on_the_target_is_on_the_target() {
+        let pvs = vec![("/dev/dm-0".to_string(), Some("vg0".to_string()))];
+        let target = set(&["/dev/sdz", "/dev/sdz3", "/dev/dm-0", "/dev/dm-1"]);
+        assert_eq!(place_volume_groups(&pvs, &target).on_target, vec!["vg0"]);
+    }
+
+    /// A VG spanning the target and another disk is not the install's to
+    /// wipe or deactivate.
+    #[test]
+    fn a_vg_spanning_another_disk_is_elsewhere() {
+        let pvs = vec![
+            ("/dev/sdz3".to_string(), Some("vg0".to_string())),
+            ("/dev/sda2".to_string(), Some("vg0".to_string())),
+        ];
+        let placed = place_volume_groups(&pvs, &set(&["/dev/sdz", "/dev/sdz3"]));
+        assert_eq!(placed.elsewhere, vec!["vg0"]);
+        assert!(placed.on_target.is_empty());
+    }
+
+    #[test]
+    fn pvs_without_a_vg_are_ignored() {
+        let pvs = vec![("/dev/sdz3".to_string(), None)];
+        assert_eq!(place_volume_groups(&pvs, &set(&[])), VgPlacement::default());
     }
 
     /// A bare `vgchange -ay` activates every VG the scan finds — the host's

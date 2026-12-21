@@ -1163,6 +1163,12 @@ impl Installer {
             return Err(crate::utils::error::DeploytixError::UserCancelled);
         }
 
+        // Now that the wipe is confirmed: release volume groups that live
+        // entirely on the target. udev activates a VG as soon as a disk
+        // carrying one is attached, and an active LV holds its partition, so
+        // the kernel could not re-read the new partition table over it.
+        self.release_target_volume_groups()?;
+
         // Create installation directory
         if !self.cmd.is_dry_run() {
             std::fs::create_dir_all(INSTALL_ROOT)?;
@@ -1178,11 +1184,18 @@ impl Installer {
             return Ok(());
         }
         if self.config.disk.use_lvm_thin {
+            // Only a VG with a PV somewhere other than the target clashes: one
+            // that lives entirely on the target (an earlier install on this
+            // same disk) is about to be wiped along with it.
             let vg = &self.config.disk.lvm_vg_name;
-            if lvm::host_volume_groups().iter().any(|v| v == vg) {
+            let placed = lvm::place_volume_groups(
+                &lvm::host_physical_volumes(),
+                &lvm::devices_on(&self.config.disk.device),
+            );
+            if placed.elsewhere.iter().any(|v| v == vg) {
                 return Err(DeploytixError::ValidationError(format!(
-                    "A volume group named '{}' already exists on this system. \
-                     Set disk.lvm_vg_name to a name that is not in use \
+                    "A volume group named '{}' already exists on another disk of this \
+                     system. Set disk.lvm_vg_name to a name that is not in use \
                      (`vgs` lists the taken ones).",
                     vg
                 )));
@@ -1204,6 +1217,30 @@ impl Installer {
                     )));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Deactivate every volume group whose PVs are all on the target disk.
+    ///
+    /// Such a VG is about to be destroyed with the partition table, so
+    /// deactivating it is not a loss; a VG with any PV elsewhere is never
+    /// touched. A recovery install keeps a partition of the target, but
+    /// `validate_recovery` refuses LVM for it, so nothing kept lives in a VG.
+    fn release_target_volume_groups(&self) -> Result<()> {
+        if self.cmd.is_dry_run() {
+            return Ok(());
+        }
+        let placed = lvm::place_volume_groups(
+            &lvm::host_physical_volumes(),
+            &lvm::devices_on(&self.config.disk.device),
+        );
+        for vg in &placed.on_target {
+            info!(
+                "Deactivating volume group '{}' left on {} by an earlier install",
+                vg, self.config.disk.device
+            );
+            lvm::deactivate_vg(&self.cmd, vg)?;
         }
         Ok(())
     }
@@ -2232,11 +2269,15 @@ impl Installer {
             close_multi_luks(&self.cmd, &self.luks_containers)?;
         }
 
-        // Close LVM thin container if used
+        // Deactivate the VG on every LVM layout, then close its container if
+        // it has one. Deactivation used to sit inside the encrypted branch
+        // only, so an unencrypted install left its LVs active on the host:
+        // the disk could not be detached cleanly, and the VG it carries kept
+        // appearing as in use.
+        if self.config.disk.use_lvm_thin {
+            lvm::deactivate_vg(&self.cmd, &self.config.disk.lvm_vg_name)?;
+        }
         if let Some(ref lvm_container) = self.luks_lvm_container {
-            // Deactivate VG first
-            let vg_name = &self.config.disk.lvm_vg_name;
-            lvm::deactivate_vg(&self.cmd, vg_name)?;
             configure::encryption::close_luks(&self.cmd, &lvm_container.mapper_name)?;
         }
 
