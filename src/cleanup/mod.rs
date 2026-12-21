@@ -92,7 +92,7 @@ impl Cleaner {
         let mut mount_points = mounts_under(&mounts, INSTALL_ROOT);
 
         // Sort by depth (deepest first)
-        mount_points.sort_by_key(|b| std::cmp::Reverse(b.matches('/').count()));
+        mount_points.sort_by_key(|b| std::cmp::Reverse(crate::disk::layouts::mount_depth(b)));
 
         // Unmount each
         for mp in &mount_points {

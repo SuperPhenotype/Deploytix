@@ -16,8 +16,8 @@ use crate::disk::formatting::{
     format_partition, format_swap, mount_btrfs_subvolumes,
 };
 use crate::disk::layouts::{
-    compute_layout_from_config, get_luks_partitions, multi_volume_subvolumes, print_layout_summary,
-    ComputedLayout, PinnedExtent,
+    compute_layout_from_config, get_luks_partitions, print_layout_summary, ComputedLayout,
+    PinnedExtent,
 };
 use crate::disk::lvm::{self, lv_path, ThinVolumeDef};
 use crate::disk::partitioning::apply_partitions;
@@ -150,6 +150,17 @@ enum Storage {
     Plain,
 }
 
+impl Storage {
+    /// Whether this backend's fstab generator writes the swap-file line
+    /// itself (so the Fstab step must not append a second one).
+    fn fstab_lists_swap_file(self) -> bool {
+        match self {
+            Storage::LvmAb | Storage::LvmThin | Storage::MultiLuks => true,
+            Storage::Zfs | Storage::Plain => false,
+        }
+    }
+}
+
 /// What a pipeline step does.
 ///
 /// A plain tag rather than a boxed closure: nearly every step needs
@@ -166,6 +177,7 @@ enum StepKind {
     LocalRepo,
     TkgKernel,
     Fstab,
+    ZfsImport,
     Crypttab,
     Swap,
     ConfigureSystem,
@@ -436,6 +448,16 @@ impl Installer {
 
         steps.push(step(StepKind::Fstab, "Generating fstab...", 5));
 
+        // The initramfs imports the root pool only; everything else (the
+        // boot pool) needs a boot-time import before the fstab mounts.
+        if storage == Storage::Zfs {
+            steps.push(step(
+                StepKind::ZfsImport,
+                "Configuring ZFS pool import...",
+                1,
+            ));
+        }
+
         let crypttab_status = match storage {
             Storage::MultiLuks => Some("Setting up keyfiles and crypttab..."),
             Storage::LvmThin | Storage::LvmAb => Some("Setting up LVM crypttab..."),
@@ -640,8 +662,9 @@ impl Installer {
                 Storage::LvmThin => self.format_lvm_volumes(),
                 Storage::MultiLuks => self.format_multi_volume_partitions(),
                 // ZFS formats its non-ZFS partitions (EFI, swap, boot) here;
-                // the pools and datasets come with the mount step.
-                Storage::Zfs | Storage::Plain => self.format_partitions(),
+                // the data pool and its datasets come with the mount step.
+                Storage::Zfs => self.format_partitions_zfs(),
+                Storage::Plain => self.format_partitions(),
             },
 
             StepKind::StorageMount => {
@@ -649,6 +672,19 @@ impl Installer {
                 // that fails partway has still mounted something.
                 self.guards
                     .register(Resource::MountTree(INSTALL_ROOT.to_string()));
+                // Every mounter enables the layout's swap partitions; they are
+                // on the target disk, so switching them off later can only
+                // ever touch this run's swap.
+                for swap in self.swap_partition_paths() {
+                    self.guards.register(Resource::Swap(swap));
+                }
+                if self.storage() == Storage::Zfs {
+                    // prepare() refused to start while a pool by this name was
+                    // imported, so whatever has this name now is this run's.
+                    self.guards.register(Resource::ZfsPool(
+                        crate::disk::formatting::ZFS_RPOOL_NAME.to_string(),
+                    ));
+                }
                 match self.storage() {
                     Storage::LvmAb => self.mount_lvm_ab_volumes(),
                     Storage::LvmThin => self.mount_lvm_volumes(),
@@ -673,22 +709,30 @@ impl Installer {
                     Storage::LvmAb => self.generate_fstab_lvm_ab()?,
                     Storage::LvmThin => self.generate_fstab_lvm_thin()?,
                     Storage::MultiLuks => self.generate_fstab_multi_volume()?,
-                    Storage::Zfs | Storage::Plain => self.generate_fstab()?,
+                    Storage::Zfs => self.generate_fstab_zfs()?,
+                    Storage::Plain => self.generate_fstab()?,
                 }
 
                 // The swap file is created for every layout that asks for one
                 // (the Swap step runs on any non-partition swap type), so its
-                // fstab entry belongs to every layout too.  It used to be
-                // appended only in the plain branch, which meant an
-                // encrypted, LVM-thin or immutable A/B install built and
-                // `mkswap`ed a multi-gigabyte file that nothing ever swapped
-                // on — and, with hibernation enabled, wrote a
-                // `resume=`/`resume_offset=` pointing into it.
-                if self.config.disk.swap_type == SwapType::FileZram {
+                // fstab entry belongs to every layout too. The multi-LUKS and
+                // both LVM generators write it themselves; the plain and ZFS
+                // ones do not, and get it appended here. Appending it to all
+                // of them listed the file twice, and `swapon -a` then failed
+                // on the second copy (OpenRC's swap service with it).
+                if self.config.disk.swap_type == SwapType::FileZram
+                    && !self.storage().fstab_lists_swap_file()
+                {
                     append_swap_file_entry(&self.config, INSTALL_ROOT)?;
                 }
                 Ok(())
             }
+
+            StepKind::ZfsImport => configure::zfs::install_import_service(
+                &self.cmd,
+                &self.config.system.init,
+                INSTALL_ROOT,
+            ),
 
             StepKind::Crypttab => match self.storage() {
                 Storage::MultiLuks => {
@@ -859,7 +903,7 @@ impl Installer {
             // take a sibling such as /installer.
             let mut mount_points = crate::cleanup::mounts_under(&mounts, INSTALL_ROOT);
 
-            mount_points.sort_by_key(|b| std::cmp::Reverse(b.matches('/').count()));
+            mount_points.sort_by_key(|b| std::cmp::Reverse(crate::disk::layouts::mount_depth(b)));
 
             for mp in &mount_points {
                 let mp = mp.as_str();
@@ -873,11 +917,30 @@ impl Installer {
             }
         }
 
-        // 2. Deactivate LVM volume group if it was created
-        if self.config.disk.use_lvm_thin {
-            let vg_name = &self.config.disk.lvm_vg_name;
+        // 2. Switch off the swap this run enabled. Swap is not a mount, so
+        //    the unmount pass above leaves it on, and the next run's sfdisk
+        //    then cannot rewrite a disk whose swap partition is busy.
+        for swap in self.guards.swaps() {
+            info!("Emergency cleanup: switching off swap on {}", swap);
+            if let Err(e) = self.cmd.force_run("swapoff", &[&swap]) {
+                warn!("Emergency cleanup: failed to switch off {}: {}", swap, e);
+            }
+        }
+
+        // 3. Export the ZFS pools this run created, and no others.
+        for pool in self.guards.zfs_pools() {
+            info!("Emergency cleanup: exporting ZFS pool {}", pool);
+            if let Err(e) = self.cmd.force_run("zpool", &["export", &pool]) {
+                warn!("Emergency cleanup: failed to export {}: {}", pool, e);
+            }
+        }
+
+        // 4. Deactivate the volume group, only if this run created it:
+        //    prepare() refuses a VG name the host already uses, so a tracked
+        //    VG is this run's own and never the host's.
+        if let Some(vg_name) = self.guards.volume_group() {
             info!("Emergency cleanup: deactivating VG {}", vg_name);
-            if let Err(e) = self.cmd.force_run("vgchange", &["-an", vg_name]) {
+            if let Err(e) = self.cmd.force_run("vgchange", &["-an", &vg_name]) {
                 warn!(
                     "Emergency cleanup: failed to deactivate VG {}: {}",
                     vg_name, e
@@ -885,11 +948,11 @@ impl Installer {
             }
         }
 
-        // 3. Kill any orphaned cryptsetup processes (e.g. luksFormat with
+        // 5. Kill any orphaned cryptsetup processes (e.g. luksFormat with
         //    integrity still writing tags).  These hold dm mappings open.
         Self::kill_orphaned_cryptsetup();
 
-        // 4. Close all LUKS and temporary-cryptsetup dm mappings.
+        // 6. Close all LUKS and temporary-cryptsetup dm mappings.
         //    Enumerate /dev/mapper for both Crypt-* (deploytix-created)
         //    and temporary-cryptsetup-* (cryptsetup internal).
         let mapper_dir = std::path::Path::new("/dev/mapper");
@@ -1051,6 +1114,12 @@ impl Installer {
             )));
         }
 
+        // Names this run is about to create must not already belong to the
+        // host: creating them fails after the disk has been wiped, and
+        // cleanup deactivating or exporting them by name would take the
+        // host's own volume group or pool down with it.
+        self.refuse_names_in_use()?;
+
         // Get device info and compute layout
         let device_info = get_device_info(&self.config.disk.device)?;
         let disk_mib = device_info.size_mib();
@@ -1099,6 +1168,43 @@ impl Installer {
             std::fs::create_dir_all(INSTALL_ROOT)?;
         }
 
+        Ok(())
+    }
+
+    /// Refuse to start when the volume group or ZFS pools this run would
+    /// create already exist on the host.
+    fn refuse_names_in_use(&self) -> Result<()> {
+        if self.cmd.is_dry_run() {
+            return Ok(());
+        }
+        if self.config.disk.use_lvm_thin {
+            let vg = &self.config.disk.lvm_vg_name;
+            if lvm::host_volume_groups().iter().any(|v| v == vg) {
+                return Err(DeploytixError::ValidationError(format!(
+                    "A volume group named '{}' already exists on this system. \
+                     Set disk.lvm_vg_name to a name that is not in use \
+                     (`vgs` lists the taken ones).",
+                    vg
+                )));
+            }
+        }
+        let zfs = self.config.disk.filesystem == Filesystem::Zfs
+            || self.config.disk.boot_filesystem == Filesystem::Zfs;
+        if zfs {
+            let imported = crate::disk::formatting::imported_zfs_pools();
+            for pool in [
+                crate::disk::formatting::ZFS_RPOOL_NAME,
+                crate::disk::formatting::ZFS_BPOOL_NAME,
+            ] {
+                if imported.iter().any(|p| p == pool) {
+                    return Err(DeploytixError::ValidationError(format!(
+                        "A ZFS pool named '{}' is already imported on this system; \
+                         export it first (`zpool export {}`).",
+                        pool, pool
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1482,6 +1588,49 @@ impl Installer {
         Ok(())
     }
 
+    /// The data pool's datasets: one per configured mount point.
+    fn zfs_datasets(&self) -> Vec<crate::disk::formatting::ZfsDataset> {
+        crate::disk::formatting::zfs_datasets(
+            self.config
+                .disk
+                .partitions
+                .iter()
+                .map(|p| p.mount_point.as_str()),
+        )
+    }
+
+    /// Device paths of the layout's swap partitions.
+    fn swap_partition_paths(&self) -> Vec<String> {
+        self.layout
+            .as_ref()
+            .map(|layout| {
+                layout
+                    .partitions
+                    .iter()
+                    .filter(|p| p.is_swap)
+                    .map(|p| partition_path(&self.config.disk.device, p.number))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Format a ZFS layout's non-ZFS partitions, and the boot pool when
+    /// `/boot` is ZFS.
+    fn format_partitions_zfs(&mut self) -> Result<()> {
+        // Before the first pool exists: every pool records the hostid it was
+        // created under, and the target is given that same id.
+        configure::zfs::ensure_host_hostid(&self.cmd)?;
+        if self.config.disk.boot_filesystem == Filesystem::Zfs {
+            // Registered before it is created, so a format that fails after
+            // `zpool create bpool` still exports it. prepare() made sure no
+            // pool of this name was imported before the run.
+            self.guards.register(Resource::ZfsPool(
+                crate::disk::formatting::ZFS_BPOOL_NAME.to_string(),
+            ));
+        }
+        self.format_partitions()
+    }
+
     /// Create ZFS pools/datasets and mount everything
     fn mount_partitions_zfs(&self) -> Result<()> {
         info!(
@@ -1494,12 +1643,25 @@ impl Installer {
             &self.cmd,
             &self.config.disk.device,
             layout,
-            &self.config.disk.filesystem,
+            &self.zfs_datasets(),
             &self.config.disk.boot_filesystem,
             INSTALL_ROOT,
         )?;
 
         Ok(())
+    }
+
+    /// Generate the fstab of a ZFS layout.
+    fn generate_fstab_zfs(&self) -> Result<()> {
+        info!("[Phase 3/6] Generating /etc/fstab for the ZFS datasets");
+        crate::install::fstab::generate_fstab_zfs(
+            &self.cmd,
+            &self.config.disk.device,
+            self.layout.as_ref().unwrap(),
+            &self.zfs_datasets(),
+            &self.config.disk.boot_filesystem,
+            INSTALL_ROOT,
+        )
     }
 
     /// Prove the linux-tkg release is reachable before the disk is touched.
@@ -1785,16 +1947,21 @@ impl Installer {
             return Ok(None);
         }
 
-        let Some(container) = self
-            .luks_containers
-            .iter()
-            .find(|c| c.volume_name == "Boot")
-        else {
+        let Some(device) = self.boot_luks_device() else {
             warn!("boot_encryption is set but no Boot LUKS container was recorded");
             return Ok(None);
         };
 
-        configure::encryption::get_luks_uuid(&container.device).map(Some)
+        configure::encryption::get_luks_uuid(device).map(Some)
+    }
+
+    /// The raw partition of the `/boot` LUKS1 container, if there is one.
+    ///
+    /// The boot container is recorded on its own, never among the data
+    /// containers: searching `luks_containers` for "Boot" always missed, and
+    /// the snapshot GRUB patch was written with an empty `BOOT_LUKS_UUID`.
+    fn boot_luks_device(&self) -> Option<&str> {
+        self.luks_boot_container.as_ref().map(|c| c.device.as_str())
     }
 
     /// Install grub-btrfs: packages, snapper root config with a top-level
@@ -2041,15 +2208,19 @@ impl Installer {
             self.finalize_immutable_ab()?;
         }
 
+        // Switch off the swap partitions this run enabled, and only those.
+        for swap in self.guards.swaps() {
+            if let Err(e) = self.cmd.run("swapoff", &[&swap]) {
+                tracing::warn!("Failed to switch off swap on {}: {}", swap, e);
+            }
+        }
+
         // Unmount all partitions
         unmount_all(&self.cmd, INSTALL_ROOT)?;
 
-        // Export ZFS pools if ZFS was used
-        if self.config.disk.filesystem == crate::config::Filesystem::Zfs
-            || self.config.disk.boot_filesystem == crate::config::Filesystem::Zfs
-        {
-            crate::disk::formatting::export_zfs_pools(&self.cmd)?;
-        }
+        // Export the pools this run created. A pool left imported here is
+        // recorded as in use by the live system, so this one fails the run.
+        crate::disk::formatting::export_zfs_pools(&self.cmd, &self.guards.zfs_pools())?;
 
         // Close LUKS boot container if opened (close before root volumes)
         if let Some(ref boot_container) = self.luks_boot_container {
@@ -2083,11 +2254,14 @@ impl Installer {
 
         let layout = self.layout.as_ref().unwrap();
 
-        // Get all LUKS partitions from layout
-        let all_luks_parts: Vec<(u32, &str)> = get_luks_partitions(layout)
+        // Get all LUKS partitions from layout, each named for what it mounts
+        // (`/` is always Root, `/home` always Home) rather than its label.
+        let names: Vec<(u32, String)> = get_luks_partitions(layout)
             .iter()
-            .map(|p| (p.number, p.name.as_str()))
+            .map(|p| (p.number, crate::disk::layouts::luks_volume_name(p)))
             .collect();
+        let all_luks_parts: Vec<(u32, &str)> =
+            names.iter().map(|(n, name)| (*n, name.as_str())).collect();
 
         if all_luks_parts.is_empty() {
             return Err(DeploytixError::ConfigError(
@@ -2162,6 +2336,24 @@ impl Installer {
             )?;
         }
 
+        // Data partitions that opted out of encryption are plain filesystems.
+        for part in layout
+            .partitions
+            .iter()
+            .filter(|p| !p.is_luks && !p.is_efi && !p.is_boot_fs && !p.is_swap && !p.is_bios_boot)
+        {
+            if part.pinned.is_some() {
+                continue;
+            }
+            let dev = partition_path(&self.config.disk.device, part.number);
+            format_partition(
+                &self.cmd,
+                &dev,
+                &self.config.disk.filesystem,
+                Some(&part.name),
+            )?;
+        }
+
         // Format SWAP partition
         let swap_part = layout.partitions.iter().find(|p| p.is_swap);
         if let Some(swap) = swap_part {
@@ -2208,11 +2400,7 @@ impl Installer {
 
         let layout = self.layout.as_ref().unwrap();
 
-        if layout.uses_subvolumes() {
-            self.mount_multi_volume_with_subvolumes()?;
-        } else {
-            self.mount_multi_volume_plain()?;
-        }
+        self.mount_multi_volume_data()?;
 
         // Mount BOOT partition
         let boot_source = if let Some(ref boot_container) = self.luks_boot_container {
@@ -2264,63 +2452,75 @@ impl Installer {
         Ok(())
     }
 
-    /// Mount multi-volume encrypted partitions with btrfs subvolumes.
+    /// The data volumes of a multi-volume LUKS install: each container's
+    /// mapped device, and the plain device of any volume that opted out.
+    fn multi_volume_set(&self) -> crate::disk::volumes::VolumeSet {
+        let layout = self.layout.as_ref().unwrap();
+        let mut set =
+            crate::disk::volumes::VolumeSet::from_layout(layout, &self.config.disk.device);
+        set.apply_encryption(&self.luks_containers);
+        if let Some(ref boot) = self.luks_boot_container {
+            set.apply_boot_encryption(boot);
+        }
+        set
+    }
+
+    /// Mount the data volumes of a multi-volume LUKS install, parents first,
+    /// each at its own mount point.
     ///
-    /// Creates subvolumes on each LUKS-mapped btrfs volume and mounts them:
-    /// - Root: @ (→ /)
-    /// - Usr:  @usr (→ /usr)
-    /// - Var:  @var (→ /var), @log (→ /var/log)
-    /// - Home: @home (→ /home)
-    fn mount_multi_volume_with_subvolumes(&self) -> Result<()> {
+    /// On btrfs every volume carries the subvolumes
+    /// [`volume_subvolumes`](crate::disk::layouts::volume_subvolumes) gives
+    /// it: the root volume the layout's plan (the full standard set when `/`
+    /// is the only volume), every other volume one subvolume for its mount
+    /// point. Paths come from the mount point, never from the label: a
+    /// `/home` labelled `USERS` used to be mounted at `/users` during the
+    /// install and at `/home` at boot, hiding the user created in between.
+    fn mount_multi_volume_data(&self) -> Result<()> {
+        let layout = self.layout.as_ref().unwrap();
+        let set = self.multi_volume_set();
+        let subvolumes = layout.uses_subvolumes();
         let temp_mount = crate::utils::paths::runtime_path("btrfs-crypto");
-        let temp_mount = temp_mount.as_str();
 
-        // Root container must be mounted first
-        let root_container = self
-            .luks_containers
+        let ordered = set.entries_mount_order();
+        let root = ordered
             .iter()
-            .find(|c| c.volume_name == "Root")
-            .ok_or_else(|| DeploytixError::ConfigError("No Root container found".to_string()))?;
+            .find(|e| e.mount_point == "/")
+            .ok_or_else(|| DeploytixError::ConfigError("No root volume found".to_string()))?;
+        if root.luks_container.is_none() {
+            return Err(DeploytixError::ConfigError(
+                "The root volume of an encrypted install has no LUKS container".to_string(),
+            ));
+        }
+        let root_device = root.device_path.clone();
 
-        let root_svols = multi_volume_subvolumes("Root");
-        create_btrfs_subvolumes(
-            &self.cmd,
-            &root_container.mapped_path,
-            &root_svols,
-            temp_mount,
-        )?;
-        mount_btrfs_subvolumes(
-            &self.cmd,
-            &root_container.mapped_path,
-            &root_svols,
-            INSTALL_ROOT,
-        )?;
-
-        // Mount other encrypted volume subvolumes
-        for container in &self.luks_containers {
-            if container.volume_name == "Root" {
-                continue;
+        if !self.cmd.is_dry_run() {
+            fs::create_dir_all(INSTALL_ROOT)?;
+        }
+        for entry in ordered {
+            if subvolumes {
+                let svols = crate::disk::layouts::volume_subvolumes(layout, &entry.mount_point);
+                create_btrfs_subvolumes(&self.cmd, &entry.device_path, &svols, &temp_mount)?;
+                mount_btrfs_subvolumes(&self.cmd, &entry.device_path, &svols, INSTALL_ROOT)?;
+            } else {
+                let target = if entry.mount_point == "/" {
+                    INSTALL_ROOT.to_string()
+                } else {
+                    format!("{}{}", INSTALL_ROOT, entry.mount_point)
+                };
+                if !self.cmd.is_dry_run() {
+                    fs::create_dir_all(&target)?;
+                }
+                self.cmd.run("mount", &[&entry.device_path, &target])?;
+                info!("Mounted {} to {}", entry.device_path, target);
             }
-
-            let svols = multi_volume_subvolumes(&container.volume_name);
-            create_btrfs_subvolumes(&self.cmd, &container.mapped_path, &svols, temp_mount)?;
-            mount_btrfs_subvolumes(&self.cmd, &container.mapped_path, &svols, INSTALL_ROOT)?;
         }
 
         // Immutable root: /etc lives on its own writable @etc subvolume on the
         // root btrfs (Crypt-Root), mounted before basestrap.
-        if self.config.packages.immutable_root {
-            crate::immutable::etc::create_and_mount_etc(
-                &self.cmd,
-                &root_container.mapped_path,
-                INSTALL_ROOT,
-            )?;
+        if subvolumes && self.config.packages.immutable_root {
+            crate::immutable::etc::create_and_mount_etc(&self.cmd, &root_device, INSTALL_ROOT)?;
             // Disk-backed /tmp (@tmp on Crypt-Root) — not a half-RAM tmpfs.
-            crate::immutable::tmp::create_and_mount_tmp(
-                &self.cmd,
-                &root_container.mapped_path,
-                INSTALL_ROOT,
-            )?;
+            crate::immutable::tmp::create_and_mount_tmp(&self.cmd, &root_device, INSTALL_ROOT)?;
             crate::immutable::write_live_pair_marker(&self.cmd, INSTALL_ROOT)?;
             // Bind sources for the read-only root's writable paths. /var is
             // mounted by now, so these land on @var and persist across sets.
@@ -2332,40 +2532,6 @@ impl Installer {
             // ...and put the pacman database inside @usr, where it is
             // snapshotted with the system rather than shared across every set.
             crate::immutable::pacman_db::create_and_bind(&self.cmd, INSTALL_ROOT)?;
-        }
-
-        Ok(())
-    }
-
-    /// Mount multi-volume encrypted partitions without subvolumes (plain mount).
-    fn mount_multi_volume_plain(&self) -> Result<()> {
-        let root_container = self
-            .luks_containers
-            .iter()
-            .find(|c| c.volume_name == "Root")
-            .ok_or_else(|| DeploytixError::ConfigError("No Root container found".to_string()))?;
-
-        if !self.cmd.is_dry_run() {
-            fs::create_dir_all(INSTALL_ROOT)?;
-        }
-        self.cmd
-            .run("mount", &[&root_container.mapped_path, INSTALL_ROOT])?;
-        info!("Mounted {} to {}", root_container.mapped_path, INSTALL_ROOT);
-
-        for container in &self.luks_containers {
-            if container.volume_name == "Root" {
-                continue;
-            }
-
-            let mount_name = container.volume_name.to_lowercase();
-            let mount_point = format!("{}/{}", INSTALL_ROOT, mount_name);
-
-            if !self.cmd.is_dry_run() {
-                fs::create_dir_all(&mount_point)?;
-            }
-            self.cmd
-                .run("mount", &[&container.mapped_path, &mount_point])?;
-            info!("Mounted {} to {}", container.mapped_path, mount_point);
         }
 
         Ok(())
@@ -2415,6 +2581,10 @@ impl Installer {
         generate_fstab_multi_volume(&MultiVolumeFstabParams {
             cmd: &self.cmd,
             containers: &self.luks_containers,
+            boot_mapped_device: self
+                .luks_boot_container
+                .as_ref()
+                .map(|c| c.mapped_path.as_str()),
             device: &self.config.disk.device,
             layout,
             filesystem: &self.config.disk.filesystem,
@@ -2658,10 +2828,12 @@ impl Installer {
 
         // Ensure VG is activated and LVs are visible
         // This is a safety measure in case the VG wasn't properly activated
-        lvm::scan_and_activate(&self.cmd)?;
+        lvm::scan_and_activate(&self.cmd, vg_name)?;
 
-        // Mount root first (use lv_paths for logging both formats)
-        let (root_device, root_mapper) = lvm::lv_paths(vg_name, "root");
+        // Mount root first. The root LV is the one mounted at `/`, whatever
+        // its partition was labelled (an `/` labelled OS is the LV `os`).
+        let root_lv = crate::disk::layouts::root_thin_volume_name(layout);
+        let (root_device, root_mapper) = lvm::lv_paths(vg_name, &root_lv);
         info!("Root LV paths: {} (or {})", root_device, root_mapper);
         if !self.cmd.is_dry_run() {
             fs::create_dir_all(INSTALL_ROOT)?;
@@ -2669,12 +2841,14 @@ impl Installer {
         self.cmd.run("mount", &[&root_device, INSTALL_ROOT])?;
         info!("Mounted {} to {}", root_device, INSTALL_ROOT);
 
-        // Mount other volumes in order
-        for vol in &self.lvm_thin_volumes {
-            if vol.mount_point == "/" {
-                continue; // Already mounted
-            }
-
+        // Mount the other volumes, parents first
+        let mut others: Vec<&ThinVolumeDef> = self
+            .lvm_thin_volumes
+            .iter()
+            .filter(|v| v.mount_point != "/")
+            .collect();
+        others.sort_by_key(|v| crate::disk::layouts::mount_depth(&v.mount_point));
+        for vol in others {
             let lv_device = lv_path(vg_name, &vol.name);
             let mount_point = format!("{}{}", INSTALL_ROOT, vol.mount_point);
 
@@ -2877,7 +3051,7 @@ impl Installer {
         info!("[Phase 2/6] Mounting slot A to {}", INSTALL_ROOT);
 
         let vg_name = &self.config.disk.lvm_vg_name;
-        lvm::scan_and_activate(&self.cmd)?;
+        lvm::scan_and_activate(&self.cmd, vg_name)?;
 
         // Slot A is the install target.
         let root_a = lv_path(vg_name, ab::ROOT_A);
@@ -2983,6 +3157,15 @@ impl Installer {
         );
         self.cmd.run("sh", &["-c", &clone])?;
 
+        // The GRUB template as installed into slot A, with its placeholder
+        // hash. Read now, while slot A is still mounted: once sealed, the
+        // image cannot be changed without changing the hash it would record.
+        let grub_template = if self.cmd.is_dry_run() {
+            String::new()
+        } else {
+            fs::read_to_string(format!("{}/etc/default/grub", INSTALL_ROOT))?
+        };
+
         // 2. Seal both slots. veritysetup requires the data device unmounted, so
         //    slot A must be unmounted here; the pipeline's own unmount in finalize
         //    handles INSTALL_ROOT, but verity needs it done first for slot A.
@@ -3007,6 +3190,7 @@ impl Installer {
             roothash_b,
         };
         self.write_ab_state_and_pointer(&state, &roothash_a)?;
+        self.write_ab_grub_template(&grub_template, &roothash_a)?;
 
         info!("Immutable A/B install sealed: active slot A");
         Ok(())
@@ -3041,14 +3225,24 @@ impl Installer {
         // Patch the authoritative grub.cfg on /boot with slot A's real root hash.
         // /etc/default/grub lives inside the now-sealed slot A (unmounted here), so
         // only grub.cfg is reachable — which is the one that governs the next boot.
+        // A pattern that matches nothing leaves the placeholder in place and
+        // the first boot fails in verity-ab, so a miss fails the install here.
         let grub_cfg = format!("{}/boot/grub/grub.cfg", INSTALL_ROOT);
-        let sed = format!(
-            "sed -i 's|deploytix.slot=[^ \"]*|deploytix.slot=A|g; \
-             s|deploytix.roothash=[^ \"]*|deploytix.roothash={h}|g' {cfg} 2>/dev/null || true",
-            h = roothash_a,
-            cfg = grub_cfg,
-        );
-        self.cmd.run("sh", &["-c", &sed])?;
+        let sed = lvm_ab::set_pointer_checked_cmd(&grub_cfg, "A", roothash_a);
+        if let Err(e) = self.cmd.run("sh", &["-c", &sed]) {
+            let _ = self.cmd.run(
+                "sh",
+                &[
+                    "-c",
+                    &format!("umount -R {r}/boot 2>/dev/null || true", r = INSTALL_ROOT),
+                ],
+            );
+            return Err(DeploytixError::ConfigError(format!(
+                "Could not set the boot pointer in {}: {} \
+                 (no deploytix.slot=/deploytix.roothash= tokens to patch?)",
+                grub_cfg, e
+            )));
+        }
 
         let _ = self.cmd.run(
             "sh",
@@ -3058,6 +3252,50 @@ impl Installer {
             ],
         );
         info!("A/B slot state written and boot pointer set to slot A");
+        Ok(())
+    }
+
+    /// Give the booted system a `/etc/default/grub` that names slot A's real
+    /// root hash.
+    ///
+    /// The copy inside slot A keeps the placeholder: it is part of the sealed
+    /// image, and changing it would change the hash it is supposed to name.
+    /// What the running system reads as `/etc` is an overlay whose writable
+    /// layer lives on the `etc_overlay` LV, outside the image, so the real
+    /// template goes there — the same place `activate_slot` edits it on every
+    /// later update. Without it, the first `grub-mkconfig` (a kernel update's
+    /// `reinstall-grub`) rebuilt `grub.cfg` with `deploytix.roothash=0`.
+    fn write_ab_grub_template(&self, template: &str, roothash_a: &str) -> Result<()> {
+        use crate::disk::lvm::ab;
+
+        let content = crate::immutable::lvm_ab::point_template_at(template, "A", roothash_a)
+            .ok_or_else(|| {
+                DeploytixError::ConfigError(
+                    "/etc/default/grub has no deploytix.slot=/deploytix.roothash= \
+                     tokens to point at slot A"
+                        .to_string(),
+                )
+            })?;
+        if self.cmd.is_dry_run() {
+            println!("  [dry-run] Would write /etc/default/grub (slot A) into the etc overlay");
+            return Ok(());
+        }
+
+        let dev = lv_path(&self.config.disk.lvm_vg_name, ab::ETC_OVERLAY);
+        let scratch = crate::utils::paths::runtime_path("etc-overlay");
+        fs::create_dir_all(&scratch)?;
+        self.cmd.run("mount", &[&dev, &scratch])?;
+        let result = (|| -> Result<()> {
+            let dir = format!("{}/upper/default", scratch);
+            fs::create_dir_all(&dir)?;
+            fs::create_dir_all(format!("{}/work", scratch))?;
+            fs::write(format!("{}/grub", dir), &content)?;
+            Ok(())
+        })();
+        let _ = self.cmd.run("umount", &[&scratch]);
+        let _ = fs::remove_dir(&scratch);
+        result?;
+        info!("Wrote the slot-A GRUB template into the /etc overlay");
         Ok(())
     }
 
@@ -3207,6 +3445,58 @@ impl Installer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    /// The multi-LUKS and LVM generators already write the swap-file line
+    /// (`generate_fstab_multi_volume`, `generate_fstab_lvm_thin`,
+    /// `generate_fstab_lvm_ab` all have a `SwapType::FileZram` arm); the plain
+    /// and ZFS ones do not. Only the latter may get it appended.
+    #[test]
+    fn the_swap_file_line_is_appended_only_where_no_generator_wrote_it() {
+        for storage in [Storage::LvmAb, Storage::LvmThin, Storage::MultiLuks] {
+            assert!(
+                storage.fstab_lists_swap_file(),
+                "{storage:?} would list it twice"
+            );
+        }
+        for storage in [Storage::Zfs, Storage::Plain] {
+            assert!(
+                !storage.fstab_lists_swap_file(),
+                "{storage:?} would not list it at all"
+            );
+        }
+        // The ZFS generator really does leave it out.
+        let zfs = crate::install::fstab::zfs_fstab_content(
+            &crate::disk::formatting::zfs_datasets(["/"]),
+            &Filesystem::Ext4,
+            Some("B"),
+            Some("E"),
+            &[],
+        );
+        assert!(!zfs.contains("swapfile"), "{zfs}");
+    }
+
+    #[test]
+    fn the_boot_luks_uuid_comes_from_the_boot_container() {
+        let mut cfg = DeploymentConfig::sample();
+        cfg.disk.encryption = true;
+        cfg.disk.boot_encryption = true;
+        let mut installer = Installer::new(cfg, true);
+        installer.luks_containers = vec![LuksContainer {
+            device: "/dev/sdz4".into(),
+            mapper_name: "Crypt-Root".into(),
+            mapped_path: "/dev/mapper/Crypt-Root".into(),
+            volume_name: "Root".into(),
+        }];
+        assert_eq!(installer.boot_luks_device(), None);
+        installer.luks_boot_container = Some(LuksContainer {
+            device: "/dev/sdz2".into(),
+            mapper_name: "Crypt-Boot".into(),
+            mapped_path: "/dev/mapper/Crypt-Boot".into(),
+            volume_name: "Boot".into(),
+        });
+        assert_eq!(installer.boot_luks_device(), Some("/dev/sdz2"));
+    }
     use crate::config::CustomPartitionEntry;
 
     // ── the pipeline ─────────────────────────────────────────────────────

@@ -17,4 +17,4 @@ pub mod system;
 pub use boot::{bootloader, grub_btrfs};
 pub use crypto::{encryption, keyfiles, secureboot, verity};
 pub use gaming::{display_manager, gamescope_update, greetd, handheld_quirks, session_switching};
-pub use system::{card_reader, hooks, locale, mkinitcpio, network, services, swap, users};
+pub use system::{card_reader, hooks, locale, mkinitcpio, network, services, swap, users, zfs};

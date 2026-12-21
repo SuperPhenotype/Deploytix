@@ -415,8 +415,8 @@ The installation is the dominant data-transformation pipeline. Each stage transf
 | None, plain FS | `[btrfs|zfs?] filesystems [usr?] [resume?]` |
 | Multi-LUKS (encryption && !lvm_thin) | `lvm2 crypttab-unlock mountcrypt` (NO `filesystems` — mountcrypt handles all) |
 | LVM thin + plain | `lvm2 [btrfs|zfs?] filesystems usr [resume?]` |
-| LVM thin + encryption | `lvm2 encrypt [btrfs|zfs?] filesystems usr [resume?]` |
-| LVM thin + encryption + boot_encryption | `lvm2 encrypt crypttab-unlock [btrfs|zfs?] filesystems usr [resume?]` |
+| LVM thin + encryption | `encrypt lvm2 [btrfs|zfs?] filesystems usr [resume?]` (encrypt first: the PV is inside `Crypt-LVM`) |
+| LVM thin + encryption + boot_encryption | `encrypt crypttab-unlock lvm2 [btrfs|zfs?] filesystems usr [resume?]` |
 
 ### Layout-by-flag matrix
 

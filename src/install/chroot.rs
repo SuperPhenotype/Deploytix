@@ -4,9 +4,12 @@ use crate::config::Filesystem;
 use crate::disk::detection::partition_path;
 use crate::disk::formatting::{
     create_btrfs_subvolumes, create_zfs_datasets, create_zfs_pool, mount_btrfs_subvolumes,
-    mount_zfs_boot, mount_zfs_datasets,
+    mount_zfs_boot, mount_zfs_datasets, ZfsDataset, ZFS_BPOOL_NAME, ZFS_RPOOL_NAME,
 };
-use crate::disk::layouts::{ComputedLayout, SubvolumeDef};
+use crate::disk::layouts::{
+    is_root_partition, mount_depth, volume_subvolumes, ComputedLayout, PartitionDef, SubvolumeDef,
+    ZFS_DATA_LABEL,
+};
 use crate::utils::command::CommandRunner;
 use crate::utils::error::Result;
 use tracing::{info, warn};
@@ -48,20 +51,8 @@ fn mount_partitions_inner(
         install_root
     );
 
-    // Sort partitions by mount point depth (root first, then deeper paths)
-    let mut mount_order: Vec<_> = layout
-        .partitions
-        .iter()
-        .filter(|p| p.mount_point.is_some() && !p.is_swap)
-        .collect();
-
-    mount_order.sort_by_key(|p| {
-        let mp = p.mount_point.as_ref().unwrap();
-        mp.matches('/').count()
-    });
-
-    // Mount each partition
-    for part in mount_order {
+    // Mount each partition, parents before children
+    for part in plain_mount_order(layout) {
         let part_path = partition_path(device, part.number);
         let mount_point = part.mount_point.as_ref().unwrap();
 
@@ -99,69 +90,80 @@ fn mount_partitions_inner(
     Ok(())
 }
 
-/// Format and mount a ZFS layout.
+/// The partitions of a plain (no subvolume, no LVM, no LUKS) layout in the
+/// order they must be mounted: `/` first, then its children, then theirs.
 ///
-/// Creates the data pool and datasets, mounts them via legacy mountpoints,
-/// then mounts EFI, boot, and swap normally.
+/// Swap and unmounted partitions are left out.
+pub(crate) fn plain_mount_order(layout: &ComputedLayout) -> Vec<&PartitionDef> {
+    let mut order: Vec<&PartitionDef> = layout
+        .partitions
+        .iter()
+        .filter(|p| p.mount_point.is_some() && !p.is_swap)
+        .collect();
+    order.sort_by_key(|p| mount_depth(p.mount_point.as_deref().unwrap_or("/")));
+    order
+}
+
+/// Create the data pool and its datasets, then mount everything.
+///
+/// `rpool` is created on the single ZFS data partition the layout collapsed
+/// the data area into, with one dataset per configured mount point. The boot
+/// pool, when `/boot` is ZFS, already exists: `format_boot_partition` created
+/// it. `/boot` is mounted before the ESP, so `/boot/efi` exists on the boot
+/// filesystem that fstab mounts at boot; it is also created on the root
+/// dataset underneath, so the ESP still has a mount point if `/boot` is ever
+/// missing.
+///
+/// Every pool this run imported ends up recorded in the target's
+/// `zpool.cache`, and the target gets the live system's hostid — the one the
+/// pools were created under.
 pub fn mount_partitions_zfs(
     cmd: &CommandRunner,
     device: &str,
     layout: &ComputedLayout,
-    _filesystem: &Filesystem,
+    datasets: &[ZfsDataset],
     boot_filesystem: &Filesystem,
     install_root: &str,
 ) -> Result<()> {
     info!("Setting up ZFS pools and datasets on {}", device);
 
-    // Find the ROOT partition to create the data pool on
-    let root_part = layout
+    let data_part = layout
         .partitions
         .iter()
-        .find(|p| p.mount_point.as_deref() == Some("/") || p.name == "ROOT")
+        .find(|p| p.name == ZFS_DATA_LABEL)
         .ok_or_else(|| {
             crate::utils::error::DeploytixError::ConfigError(
-                "No ROOT partition found for ZFS layout".to_string(),
+                "No ZFS data partition found in the layout".to_string(),
             )
         })?;
-    let root_path = partition_path(device, root_part.number);
+    let data_path = partition_path(device, data_part.number);
 
-    // Create the data pool and datasets
-    create_zfs_pool(cmd, &root_path)?;
-    create_zfs_datasets(cmd)?;
+    create_zfs_pool(cmd, &data_path)?;
+    create_zfs_datasets(cmd, datasets)?;
 
-    // Mount datasets to install root
     if !cmd.is_dry_run() {
         std::fs::create_dir_all(install_root)?;
     }
-    mount_zfs_datasets(cmd, install_root)?;
+    mount_zfs_datasets(cmd, datasets, install_root)?;
 
-    // Mount boot partition
+    // The ESP's mount point on the root dataset, under wherever /boot mounts.
+    if !cmd.is_dry_run() {
+        std::fs::create_dir_all(format!("{}/boot/efi", install_root))?;
+    }
+
+    // /boot, before the ESP that mounts inside it.
     if *boot_filesystem == Filesystem::Zfs {
-        // Boot pool was already created by format_boot_partition()
         mount_zfs_boot(cmd, install_root)?;
-    } else if *boot_filesystem == Filesystem::Btrfs {
-        // Btrfs boot: create @boot subvolume and mount with subvol=@boot
-        let boot_part = layout.partitions.iter().find(|p| p.is_boot_fs);
-        if let Some(boot) = boot_part {
-            let boot_dev = partition_path(device, boot.number);
+    } else if let Some(boot) = layout.partitions.iter().find(|p| p.is_boot_fs) {
+        let boot_dev = partition_path(device, boot.number);
+        if *boot_filesystem == Filesystem::Btrfs {
             mount_boot_btrfs_subvolume(cmd, &boot_dev, install_root)?;
-        }
-    } else {
-        // Non-ZFS, non-btrfs boot: mount the partition normally
-        let boot_part = layout.partitions.iter().find(|p| p.is_boot_fs);
-        if let Some(boot) = boot_part {
-            let boot_dev = partition_path(device, boot.number);
-            let boot_mount = format!("{}/boot", install_root);
-            if !cmd.is_dry_run() {
-                std::fs::create_dir_all(&boot_mount)?;
-            }
-            cmd.run("mount", &[&boot_dev, &boot_mount])?;
+        } else {
+            cmd.run("mount", &[&boot_dev, &format!("{}/boot", install_root)])?;
         }
     }
 
-    // Mount EFI partition
-    let efi_part = layout.partitions.iter().find(|p| p.is_efi);
-    if let Some(efi) = efi_part {
+    if let Some(efi) = layout.partitions.iter().find(|p| p.is_efi) {
         let efi_dev = partition_path(device, efi.number);
         let efi_mount = format!("{}/boot/efi", install_root);
         if !cmd.is_dry_run() {
@@ -170,7 +172,16 @@ pub fn mount_partitions_zfs(
         cmd.run("mount", &[&efi_dev, &efi_mount])?;
     }
 
-    // Enable swap
+    // The target's identity has to match the pools before its initramfs is
+    // built: the hostid the pools were created under, and a cache naming them.
+    crate::configure::zfs::copy_hostid(cmd, install_root)?;
+    let mut pools = Vec::new();
+    if *boot_filesystem == Filesystem::Zfs {
+        pools.push(ZFS_BPOOL_NAME.to_string());
+    }
+    pools.push(ZFS_RPOOL_NAME.to_string());
+    crate::configure::zfs::record_pools_in_target(cmd, &pools, install_root)?;
+
     for part in &layout.partitions {
         if part.is_swap {
             let part_path = partition_path(device, part.number);
@@ -197,11 +208,11 @@ fn mount_partitions_with_subvolumes(
     let subvolumes = layout.subvolumes.as_ref().unwrap();
     info!("Setting up btrfs subvolumes on {} (root partition)", device);
 
-    // Find the ROOT partition
+    // Find the root partition, by what it mounts rather than its label
     let root_part = layout
         .partitions
         .iter()
-        .find(|p| p.name == "ROOT")
+        .find(|p| is_root_partition(p))
         .ok_or_else(|| {
             crate::utils::error::DeploytixError::ConfigError(
                 "No ROOT partition found for subvolume layout".to_string(),
@@ -240,14 +251,18 @@ fn mount_partitions_with_subvolumes(
         }
     }
 
-    // Mount remaining partitions (EFI, swap, and other btrfs data partitions).
-    // Data partitions that carry a per-partition btrfs subvolume (subvolume_name.is_some())
-    // are mounted via `subvol=@name` instead of a raw filesystem mount.
-    for part in &layout.partitions {
-        if part.name == "ROOT" || part.is_boot_fs {
-            continue; // Already handled above
-        }
+    // Mount remaining partitions (EFI, swap, and other btrfs data partitions),
+    // parents first. Data partitions that carry a per-partition btrfs
+    // subvolume (subvolume_name.is_some()) are mounted via `subvol=@name`
+    // instead of a raw filesystem mount.
+    let mut rest: Vec<&PartitionDef> = layout
+        .partitions
+        .iter()
+        .filter(|p| !is_root_partition(p) && !p.is_boot_fs)
+        .collect();
+    rest.sort_by_key(|p| mount_depth(p.mount_point.as_deref().unwrap_or("/")));
 
+    for part in rest {
         if part.is_swap {
             let part_path = partition_path(device, part.number);
             info!("Enabling swap on {}", part_path);
@@ -256,25 +271,9 @@ fn mount_partitions_with_subvolumes(
             let part_path = partition_path(device, part.number);
 
             if let Some(ref subvol_name) = part.subvolume_name {
-                // Btrfs partition with a dedicated subvolume: create the subvolume
-                // then mount it with `subvol=@name`.
-                //
-                // /var is special: in addition to its own "@var" subvolume it
-                // also hosts "@log" (→ /var/log) so that logs can be excluded
-                // from snapshots independently.
-                let mut part_subvols = vec![SubvolumeDef {
-                    name: subvol_name.clone(),
-                    mount_point: mount_point.clone(),
-                    mount_options: "defaults,noatime,compress=zstd".to_string(),
-                }];
-                if mount_point == "/var" {
-                    part_subvols.push(SubvolumeDef {
-                        name: "@log".to_string(),
-                        mount_point: "/var/log".to_string(),
-                        mount_options: "defaults,noatime,compress=zstd".to_string(),
-                    });
-                }
-
+                // Btrfs partition with a dedicated subvolume (plus @log on
+                // /var, so logs can be excluded from snapshots of /var).
+                let part_subvols = volume_subvolumes(layout, mount_point);
                 let temp_mount = crate::utils::paths::runtime_path(&format!(
                     "btrfs-{}",
                     subvol_name.trim_start_matches('@')
@@ -315,7 +314,7 @@ pub fn mount_boot_btrfs_subvolume(
     let boot_subvol = vec![SubvolumeDef {
         name: "@boot".to_string(),
         mount_point: "/boot".to_string(),
-        mount_options: "defaults,noatime,compress=zstd".to_string(),
+        mount_options: crate::disk::layouts::BTRFS_MOUNT_OPTIONS.to_string(),
     }];
     let boot_temp = crate::utils::paths::runtime_path("btrfs-boot");
     let boot_temp = boot_temp.as_str();
@@ -328,8 +327,8 @@ pub fn mount_boot_btrfs_subvolume(
 pub fn unmount_all(cmd: &CommandRunner, install_root: &str) -> Result<()> {
     info!("Unmounting all partitions from {}", install_root);
 
-    // Disable swap
-    let _ = cmd.run("swapoff", &["-a"]);
+    // Swap is not touched here: `swapoff -a` would also take the host's own
+    // swap away. The installer switches off exactly the swaps it enabled.
 
     // Get list of mounted filesystems under install_root
     let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
@@ -346,7 +345,7 @@ pub fn unmount_all(cmd: &CommandRunner, install_root: &str) -> Result<()> {
         .collect();
 
     // Sort by depth (deepest first for proper unmounting)
-    mount_points.sort_by_key(|b| std::cmp::Reverse(b.matches('/').count()));
+    mount_points.sort_by_key(|b| std::cmp::Reverse(mount_depth(b)));
 
     // Unmount each
     for mp in mount_points {
@@ -360,4 +359,136 @@ pub fn unmount_all(cmd: &CommandRunner, install_root: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::layouts::partition_types;
+
+    fn part(number: u32, name: &str, mount_point: &str) -> PartitionDef {
+        PartitionDef {
+            number,
+            name: name.to_string(),
+            size_mib: 1024,
+            type_guid: partition_types::LINUX_FILESYSTEM.to_string(),
+            mount_point: Some(mount_point.to_string()),
+            is_swap: false,
+            is_efi: name == "EFI",
+            is_luks: false,
+            is_bios_boot: name == "BOOT",
+            is_boot_fs: name == "BOOT",
+            attributes: None,
+            subvolume_name: None,
+            pinned: None,
+        }
+    }
+
+    /// One pool for the whole data area, created on the collapsed ZFS
+    /// partition; `/boot` mounted before the ESP inside it.
+    #[test]
+    fn the_zfs_mount_step_creates_one_rpool_and_mounts_boot_before_the_esp() {
+        use crate::utils::command::{recorded_commands, recording_dry_run};
+        let mut cfg = crate::config::DeploymentConfig::sample();
+        cfg.disk.filesystem = Filesystem::Zfs;
+        cfg.disk.boot_filesystem = Filesystem::Ext4;
+        cfg.disk.encryption = false;
+        cfg.disk.use_lvm_thin = false;
+        cfg.disk.partitions = crate::config::default_partitions();
+        let layout =
+            crate::disk::layouts::compute_layout_from_config(&cfg.disk, 100 * 1024).unwrap();
+        let zfs_part = layout
+            .partitions
+            .iter()
+            .find(|p| p.name == ZFS_DATA_LABEL)
+            .unwrap()
+            .number;
+        let datasets = crate::disk::formatting::zfs_datasets(
+            cfg.disk.partitions.iter().map(|p| p.mount_point.as_str()),
+        );
+
+        let (cmd, rx) = recording_dry_run();
+        mount_partitions_zfs(
+            &cmd,
+            "/dev/sdz",
+            &layout,
+            &datasets,
+            &Filesystem::Ext4,
+            "/install",
+        )
+        .unwrap();
+        let cmds = recorded_commands(&rx);
+
+        let creates: Vec<&String> = cmds
+            .iter()
+            .filter(|c| c.starts_with("zpool create"))
+            .collect();
+        assert_eq!(creates.len(), 1, "{cmds:#?}");
+        assert!(
+            creates[0].ends_with(&format!("rpool /dev/sdz{}", zfs_part)),
+            "{}",
+            creates[0]
+        );
+        assert!(cmds
+            .iter()
+            .any(|c| c.contains("zfs create -p -o mountpoint=legacy rpool/usr")));
+
+        let pos = |suffix: &str| {
+            cmds.iter()
+                .position(|c| c.starts_with("mount ") && c.ends_with(suffix))
+                .unwrap_or_else(|| panic!("no mount onto {suffix}: {cmds:#?}"))
+        };
+        let root = pos("rpool/ROOT /install");
+        let boot = pos(" /install/boot");
+        let efi = pos(" /install/boot/efi");
+        assert!(root < boot && boot < efi, "{cmds:#?}");
+        assert!(cmds
+            .iter()
+            .any(|c| c == "zpool set cachefile=/install/etc/zfs/zpool.cache rpool"));
+    }
+
+    /// The layout vec is EFI, BOOT, ROOT — the order every computed layout
+    /// uses. Counting slashes put `/` and `/boot` at the same depth and kept
+    /// that order, so `/boot` was mounted first and then covered by `/`.
+    #[test]
+    fn plain_mount_order_mounts_root_before_boot_before_efi() {
+        let layout = ComputedLayout {
+            partitions: vec![
+                part(1, "EFI", "/boot/efi"),
+                part(2, "BOOT", "/boot"),
+                part(3, "ROOT", "/"),
+            ],
+            total_mib: 100_000,
+            subvolumes: None,
+            planned_thin_volumes: None,
+        };
+        let order: Vec<&str> = plain_mount_order(&layout)
+            .iter()
+            .map(|p| p.mount_point.as_deref().unwrap())
+            .collect();
+        assert_eq!(order, vec!["/", "/boot", "/boot/efi"]);
+    }
+
+    #[test]
+    fn plain_mount_order_puts_root_first_among_siblings() {
+        let layout = ComputedLayout {
+            partitions: vec![
+                part(1, "EFI", "/boot/efi"),
+                part(2, "BOOT", "/boot"),
+                part(3, "USR", "/usr"),
+                part(4, "VAR", "/var"),
+                part(5, "ROOT", "/"),
+                part(6, "HOME", "/home"),
+            ],
+            total_mib: 100_000,
+            subvolumes: None,
+            planned_thin_volumes: None,
+        };
+        let order: Vec<&str> = plain_mount_order(&layout)
+            .iter()
+            .map(|p| p.mount_point.as_deref().unwrap())
+            .collect();
+        assert_eq!(order[0], "/");
+        assert_eq!(order.last(), Some(&"/boot/efi"));
+    }
 }

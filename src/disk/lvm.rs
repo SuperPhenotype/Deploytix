@@ -407,17 +407,12 @@ pub fn lv_paths(vg_name: &str, lv_name: &str) -> (String, String) {
     (lv_path(vg_name, lv_name), lv_mapper_path(vg_name, lv_name))
 }
 
-/// Scan for and activate all volume groups
+/// Rescan and activate one volume group.
 ///
-/// Useful for recovery scenarios where VGs need to be discovered.
-pub fn scan_and_activate(cmd: &CommandRunner) -> Result<()> {
-    info!("Scanning for LVM volume groups");
-
-    if cmd.is_dry_run() {
-        println!("  [dry-run] vgscan");
-        println!("  [dry-run] vgchange -ay");
-        return Ok(());
-    }
+/// Only `vg_name`: a bare `vgchange -ay` activates every volume group the
+/// scan finds, the host's own included.
+pub fn scan_and_activate(cmd: &CommandRunner, vg_name: &str) -> Result<()> {
+    info!("Scanning for LVM volume group {}", vg_name);
 
     cmd.run("vgscan", &[])
         .map_err(|e| DeploytixError::CommandFailed {
@@ -425,9 +420,9 @@ pub fn scan_and_activate(cmd: &CommandRunner) -> Result<()> {
             stderr: e.to_string(),
         })?;
 
-    cmd.run("vgchange", &["-ay"])
+    cmd.run("vgchange", &["-ay", vg_name])
         .map_err(|e| DeploytixError::CommandFailed {
-            command: "vgchange -ay".to_string(),
+            command: format!("vgchange -ay {}", vg_name),
             stderr: e.to_string(),
         })?;
 
@@ -435,6 +430,29 @@ pub fn scan_and_activate(cmd: &CommandRunner) -> Result<()> {
     let _ = cmd.run("udevadm", &["settle"]);
 
     Ok(())
+}
+
+/// The names of the volume groups that already exist on this host.
+///
+/// Empty when LVM is not installed: then there are none to collide with.
+pub fn host_volume_groups() -> Vec<String> {
+    std::process::Command::new("vgs")
+        .args(["--noheadings", "-o", "vg_name"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_vg_names(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+/// Parse `vgs --noheadings -o vg_name` output.
+fn parse_vg_names(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Get thin pool usage information
@@ -479,6 +497,29 @@ pub fn get_thin_pool_usage(vg_name: &str, pool_name: &str) -> Result<(f64, f64)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_vg_names_reads_vgs_output() {
+        assert_eq!(parse_vg_names("  vg0\n  data \n\n"), vec!["vg0", "data"]);
+        assert!(parse_vg_names("").is_empty());
+    }
+
+    /// A bare `vgchange -ay` activates every VG the scan finds — the host's
+    /// own included.
+    #[test]
+    fn scan_and_activate_names_the_volume_group() {
+        let (cmd, rx) = crate::utils::command::recording_dry_run();
+        scan_and_activate(&cmd, "deploytix0").unwrap();
+        let cmds = crate::utils::command::recorded_commands(&rx);
+        assert!(
+            cmds.contains(&"vgchange -ay deploytix0".to_string()),
+            "{cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|c| c.trim_end() == "vgchange -ay"),
+            "{cmds:?}"
+        );
+    }
 
     #[test]
     fn mapper_path_doubles_hyphens() {

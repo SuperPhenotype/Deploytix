@@ -126,7 +126,7 @@ impl DiskWipeGuard {
             })
             .collect();
 
-        mount_points.sort_by_key(|b| std::cmp::Reverse(b.matches('/').count()));
+        mount_points.sort_by_key(|b| std::cmp::Reverse(crate::disk::layouts::mount_depth(b)));
 
         for mp in mount_points {
             info!("DiskWipeGuard: unmounting {}", mp);

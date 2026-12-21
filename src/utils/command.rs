@@ -242,6 +242,20 @@ pub fn drive_in_artix_chroot(
     }
 }
 
+/// A dry-run runner that records every command it skips, and the receiving
+/// end of its recorder. For tests that assert on the command sequence.
+#[cfg(test)]
+pub(crate) fn recording_dry_run() -> (CommandRunner, std::sync::mpsc::Receiver<OperationRecord>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    (CommandRunner::new(true).with_recorder(tx), rx)
+}
+
+/// Drain a recorder into the plain command lines it received.
+#[cfg(test)]
+pub(crate) fn recorded_commands(rx: &std::sync::mpsc::Receiver<OperationRecord>) -> Vec<String> {
+    rx.try_iter().map(|r| r.command).collect()
+}
+
 /// Log a command that would be run (for dry-run mode)
 pub fn log_dry_run(program: &str, args: &[&str]) {
     println!("  [dry-run] {} {}", program, args.join(" "));
@@ -330,6 +344,23 @@ impl CommandRunner {
         }
     }
 
+    /// Record a command a dry run skipped, if a recorder is attached.
+    ///
+    /// Lets a test drive real install code in dry-run mode and read back the
+    /// exact commands it would have run.
+    fn record_dry_run(&self, command_str: &str) {
+        if let Some(ref tx) = self.recorder {
+            let _ = tx.send(OperationRecord {
+                command: command_str.to_string(),
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+                duration: Duration::ZERO,
+                success: true,
+            });
+        }
+    }
+
     /// Record a failed command (one that could not be spawned at all).
     fn record_err(&self, command_str: &str, err: &DeploytixError, elapsed: Duration) {
         if let Some(ref tx) = self.recorder {
@@ -350,6 +381,7 @@ impl CommandRunner {
         }
         if self.dry_run {
             log_dry_run(program, args);
+            self.record_dry_run(&format!("{} {}", program, args.join(" ")));
             Ok(None)
         } else {
             let cmd_str = format!("{} {}", program, args.join(" "));
@@ -406,6 +438,7 @@ impl CommandRunner {
         }
         if self.dry_run {
             println!("  [dry-run] chroot {} bash -c '{}'", chroot_path, command);
+            self.record_dry_run(&format!("chroot {} bash -c '{}'", chroot_path, command));
             Ok(None)
         } else {
             let cmd_str = format!("chroot {} bash -c '{}'", chroot_path, command);
@@ -535,6 +568,7 @@ impl CommandRunner {
     pub fn force_run(&self, program: &str, args: &[&str]) -> Result<Option<Output>> {
         if self.dry_run {
             log_dry_run(program, args);
+            self.record_dry_run(&format!("{} {}", program, args.join(" ")));
             Ok(None)
         } else {
             let cmd_str = format!("{} {}", program, args.join(" "));

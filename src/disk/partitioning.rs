@@ -110,8 +110,11 @@ pub fn build_sfdisk_script(
 
         // Add GPT attributes.
         // is_bios_boot maps to the LegacyBIOSBootable GPT attribute bit — the
-        // same flag toggled by fdisk's expert-mode "Bootable" option, which
-        // tells GRUB where the /boot filesystem lives on legacy BIOS systems.
+        // flag fdisk's expert-mode "Bootable" option toggles. It is a hint for
+        // firmware that boots GPT disks through a legacy MBR shim; it does not
+        // make the disk BIOS-bootable with GRUB. That needs an EF02 BIOS boot
+        // partition and `grub-install --target=i386-pc`, neither of which
+        // deploytix creates: installs are UEFI only (x86_64-efi, --removable).
         let mut attrs: Vec<String> = Vec::new();
         if part.is_bios_boot {
             attrs.push("LegacyBIOSBootable".to_string());

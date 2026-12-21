@@ -35,6 +35,10 @@ pub enum Resource {
     Luks(String),
     /// An active LVM volume group, by name.
     VolumeGroup(String),
+    /// A ZFS pool this run created, by name.
+    ZfsPool(String),
+    /// A swap device this run enabled, by path.
+    Swap(String),
 }
 
 /// The resources an install has opened, in the order it opened them.
@@ -78,6 +82,36 @@ impl ResourceStack {
         &self.entries
     }
 
+    /// The ZFS pools tracked, in the order they were created.
+    pub fn zfs_pools(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter_map(|r| match r {
+                Resource::ZfsPool(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The swap devices tracked.
+    pub fn swaps(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter_map(|r| match r {
+                Resource::Swap(d) => Some(d.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The volume group tracked, if any.
+    pub fn volume_group(&self) -> Option<String> {
+        self.entries.iter().find_map(|r| match r {
+            Resource::VolumeGroup(v) => Some(v.clone()),
+            _ => None,
+        })
+    }
+
     /// Release everything, most recently opened first.
     ///
     /// Best-effort by construction: this runs from `Drop`, where propagating
@@ -91,6 +125,12 @@ impl ResourceStack {
                 }
                 Resource::VolumeGroup(ref vg) => {
                     run_quiet("vgchange", &["-an", vg], self.dry_run);
+                }
+                Resource::ZfsPool(ref pool) => {
+                    run_quiet("zpool", &["export", pool], self.dry_run);
+                }
+                Resource::Swap(ref device) => {
+                    run_quiet("swapoff", &[device], self.dry_run);
                 }
             }
         }
@@ -122,7 +162,7 @@ fn release_mount_tree(root: &str, dry_run: bool) {
             (parts.len() >= 2 && parts[1].starts_with(root)).then_some(parts[1])
         })
         .collect();
-    points.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
+    points.sort_by_key(|p| std::cmp::Reverse(crate::disk::layouts::mount_depth(p)));
 
     for mp in points {
         if !run_quiet("umount", &[mp], dry_run) {
@@ -158,6 +198,23 @@ mod tests {
         stack.register(Resource::Luks("Crypt-Root".into()));
         stack.register(Resource::Luks("Crypt-Home".into()));
         assert_eq!(stack.tracked().len(), 2);
+        stack.disarm();
+    }
+
+    #[test]
+    fn the_stack_reports_only_what_this_run_registered() {
+        let mut stack = ResourceStack::new(true);
+        assert!(
+            stack.volume_group().is_none(),
+            "no VG unless this run made one"
+        );
+        stack.register(Resource::Swap("/dev/sdz3".into()));
+        stack.register(Resource::ZfsPool("bpool".into()));
+        stack.register(Resource::ZfsPool("rpool".into()));
+        stack.register(Resource::VolumeGroup("vg9".into()));
+        assert_eq!(stack.swaps(), vec!["/dev/sdz3"]);
+        assert_eq!(stack.zfs_pools(), vec!["bpool", "rpool"]);
+        assert_eq!(stack.volume_group().as_deref(), Some("vg9"));
         stack.disarm();
     }
 

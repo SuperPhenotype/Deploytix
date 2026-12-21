@@ -59,26 +59,15 @@ pub fn format_partition(
             cmd.run("mkfs.f2fs", &args)
         }
         Filesystem::Zfs => {
-            // ZFS uses zpool create rather than a traditional mkfs tool.
-            // The pool name is taken from the label when provided, otherwise
-            // derived from the partition path's last component.
-            let pool_name =
-                label.unwrap_or_else(|| partition.rsplit('/').next().unwrap_or("zpool"));
-            cmd.run(
-                "zpool",
-                &[
-                    "create",
-                    "-f",
-                    "-m",
-                    "none",
-                    "-o",
-                    "ashift=12",
-                    "-O",
-                    "atime=off",
-                    pool_name,
-                    partition,
-                ],
-            )
+            // A ZFS data area is one pool (`rpool`), created by the mount
+            // step across the single collapsed data partition. Creating a
+            // pool per partition here is what used to leave ROOT/USR/VAR/HOME
+            // imported as four pools, so the later `zpool create rpool` on
+            // ROOT's vdev failed. Nothing should reach this arm any more.
+            return Err(DeploytixError::FilesystemError(format!(
+                "{} cannot be formatted as ZFS on its own: ZFS data lives in the {} pool",
+                partition, ZFS_RPOOL_NAME
+            )));
         }
     };
 
@@ -252,6 +241,13 @@ pub fn format_all_partitions(
             // /boot filesystem: kernel, initramfs, and GRUB config live here.
             // Formatted with the chosen boot filesystem (not the data filesystem).
             format_boot_partition(cmd, &part_path, boot_filesystem)?;
+        } else if *filesystem == Filesystem::Zfs {
+            // The ZFS data partition is the vdev of `rpool`, which the mount
+            // step creates (with its datasets) in one go.
+            info!(
+                "Skipping {} ({}): it becomes the {} vdev in the mount step",
+                part_path, part.name, ZFS_RPOOL_NAME
+            );
         } else {
             format_partition(cmd, &part_path, filesystem, Some(&part.name))?;
         }
@@ -326,12 +322,6 @@ pub const ZFS_BOOT_DATASET: &str = "bpool/BOOT";
 pub fn create_zfs_pool(cmd: &CommandRunner, device: &str) -> Result<()> {
     info!("Creating ZFS data pool ({}) on {}", ZFS_RPOOL_NAME, device);
 
-    if cmd.is_dry_run() {
-        println!("  [dry-run] zpool create -f -o ashift=12 -O mountpoint=none -O atime=off -O compression=zstd -O xattr=sa -O acltype=posixacl {} {}",
-            ZFS_RPOOL_NAME, device);
-        return Ok(());
-    }
-
     cmd.run(
         "zpool",
         &[
@@ -369,12 +359,6 @@ pub fn create_zfs_pool(cmd: &CommandRunner, device: &str) -> Result<()> {
 /// initramfs are always accessible at early boot.
 fn create_zfs_boot_pool(cmd: &CommandRunner, device: &str) -> Result<()> {
     info!("Creating ZFS boot pool ({}) on {}", ZFS_BPOOL_NAME, device);
-
-    if cmd.is_dry_run() {
-        println!("  [dry-run] zpool create -f -d -o ashift=12 -o feature@... -O mountpoint=none -O compression=lz4 {} {}",
-            ZFS_BPOOL_NAME, device);
-        return Ok(());
-    }
 
     // GRUB-compatible feature flags — enable only the features GRUB's ZFS
     // driver can handle. Everything else stays disabled so the boot pool
@@ -435,72 +419,116 @@ fn create_zfs_boot_pool(cmd: &CommandRunner, device: &str) -> Result<()> {
     })
 }
 
-/// Standard ZFS dataset layout for a system installation.
+/// One dataset of the data pool and where it is mounted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZfsDataset {
+    /// Full dataset name, e.g. `rpool/home`.
+    pub name: String,
+    /// Mount point in the installed system, e.g. `/home`.
+    pub mount_point: String,
+}
+
+/// The datasets of the data pool for the configured mount points.
 ///
-/// All datasets use `mountpoint=legacy` so they can be managed via fstab.
-pub const ZFS_DATASETS: &[(&str, &str)] = &[
-    ("rpool/ROOT", "/"),
-    ("rpool/home", "/home"),
-    ("rpool/var", "/var"),
-    ("rpool/var/log", "/var/log"),
-];
-
-/// Create the standard ZFS dataset hierarchy under an existing data pool.
-pub fn create_zfs_datasets(cmd: &CommandRunner) -> Result<()> {
-    info!("Creating ZFS datasets under {}", ZFS_RPOOL_NAME);
-
-    if cmd.is_dry_run() {
-        for (ds, mp) in ZFS_DATASETS {
-            println!(
-                "  [dry-run] zfs create -o mountpoint=legacy {} (→ {})",
-                ds, mp
-            );
+/// `/` is `rpool/ROOT`; every other mount point is the same path under the
+/// pool (`/usr` is `rpool/usr`, `/var/lib/machines` is
+/// `rpool/var/lib/machines`). A configured `/var` also gets `rpool/var/log`,
+/// as it always has, so logs can be excluded from snapshots of `/var`. The
+/// list is sorted parents first, which is the order they must be mounted in.
+///
+/// This used to be a fixed table (`/`, `/home`, `/var`, `/var/log`), so a
+/// configured `/usr` got no dataset: `/usr` landed on `rpool/ROOT` while the
+/// initramfs was still told to mount a separate `/usr`.
+pub fn zfs_datasets<'a>(mount_points: impl IntoIterator<Item = &'a str>) -> Vec<ZfsDataset> {
+    let mut datasets: Vec<ZfsDataset> = Vec::new();
+    let mut push = |mount_point: &str| {
+        let mount_point = if mount_point == "/" {
+            "/".to_string()
+        } else {
+            format!("/{}", mount_point.trim_matches('/'))
+        };
+        if datasets.iter().any(|d| d.mount_point == mount_point) {
+            return;
         }
-        return Ok(());
+        let name = if mount_point == "/" {
+            ZFS_ROOT_DATASET.to_string()
+        } else {
+            format!("{}{}", ZFS_RPOOL_NAME, mount_point)
+        };
+        datasets.push(ZfsDataset { name, mount_point });
+    };
+
+    let mount_points: Vec<&str> = mount_points.into_iter().collect();
+    push("/");
+    for mp in &mount_points {
+        push(mp);
+    }
+    if mount_points
+        .iter()
+        .any(|mp| mp.trim_end_matches('/') == "/var")
+    {
+        push("/var/log");
     }
 
-    for (ds, mp) in ZFS_DATASETS {
-        cmd.run("zfs", &["create", "-o", "mountpoint=legacy", ds])
-            .map(|_| ())
-            .map_err(|e| {
-                DeploytixError::FilesystemError(format!(
-                    "Failed to create ZFS dataset {} ({}): {}",
-                    ds, mp, e
-                ))
-            })?;
-        info!("Created dataset {} → {}", ds, mp);
+    datasets.sort_by_key(|d| crate::disk::layouts::mount_depth(&d.mount_point));
+    datasets
+}
+
+/// Create the datasets under an existing data pool.
+///
+/// `-p` creates any missing parent (`rpool/var/lib` for
+/// `rpool/var/lib/machines` with no `/var` dataset); such a parent inherits
+/// the pool's `mountpoint=none` and is never mounted.
+pub fn create_zfs_datasets(cmd: &CommandRunner, datasets: &[ZfsDataset]) -> Result<()> {
+    info!("Creating ZFS datasets under {}", ZFS_RPOOL_NAME);
+
+    for ds in datasets {
+        cmd.run(
+            "zfs",
+            &["create", "-p", "-o", "mountpoint=legacy", &ds.name],
+        )
+        .map_err(|e| {
+            DeploytixError::FilesystemError(format!(
+                "Failed to create ZFS dataset {} ({}): {}",
+                ds.name, ds.mount_point, e
+            ))
+        })?;
+        info!("Created dataset {} → {}", ds.name, ds.mount_point);
     }
 
     Ok(())
 }
 
-/// Mount all ZFS datasets under the given install root (shallowest first).
-pub fn mount_zfs_datasets(cmd: &CommandRunner, install_root: &str) -> Result<()> {
+/// Mount the datasets under the given install root, parents first.
+pub fn mount_zfs_datasets(
+    cmd: &CommandRunner,
+    datasets: &[ZfsDataset],
+    install_root: &str,
+) -> Result<()> {
     info!("Mounting ZFS datasets to {}", install_root);
 
-    // ZFS_DATASETS is already ordered shallowest-first
-    for (ds, mp) in ZFS_DATASETS {
-        let target = if *mp == "/" {
+    let mut ordered: Vec<&ZfsDataset> = datasets.iter().collect();
+    ordered.sort_by_key(|d| crate::disk::layouts::mount_depth(&d.mount_point));
+
+    for ds in ordered {
+        let target = if ds.mount_point == "/" {
             install_root.to_string()
         } else {
-            format!("{}{}", install_root, mp)
+            format!("{}{}", install_root, ds.mount_point)
         };
 
         if !cmd.is_dry_run() {
             fs::create_dir_all(&target)?;
         }
 
-        if cmd.is_dry_run() {
-            println!("  [dry-run] mount -t zfs {} {}", ds, target);
-        } else {
-            cmd.run("mount", &["-t", "zfs", ds, &target]).map_err(|e| {
+        cmd.run("mount", &["-t", "zfs", &ds.name, &target])
+            .map_err(|e| {
                 DeploytixError::FilesystemError(format!(
                     "Failed to mount ZFS dataset {}: {}",
-                    ds, e
+                    ds.name, e
                 ))
             })?;
-            info!("Mounted {} to {}", ds, target);
-        }
+        info!("Mounted {} to {}", ds.name, target);
     }
 
     Ok(())
@@ -518,11 +546,6 @@ pub fn mount_zfs_boot(cmd: &CommandRunner, install_root: &str) -> Result<()> {
         fs::create_dir_all(&target)?;
     }
 
-    if cmd.is_dry_run() {
-        println!("  [dry-run] mount -t zfs {} {}", ZFS_BOOT_DATASET, target);
-        return Ok(());
-    }
-
     cmd.run("mount", &["-t", "zfs", ZFS_BOOT_DATASET, &target])
         .map(|_| ())
         .map_err(|e| {
@@ -530,13 +553,41 @@ pub fn mount_zfs_boot(cmd: &CommandRunner, install_root: &str) -> Result<()> {
         })
 }
 
-/// Export (unmount) ZFS pools during cleanup.
-pub fn export_zfs_pools(cmd: &CommandRunner) -> Result<()> {
-    info!("Exporting ZFS pools");
-    // Export boot pool first, then data pool
-    let _ = cmd.run("zpool", &["export", ZFS_BPOOL_NAME]);
-    let _ = cmd.run("zpool", &["export", ZFS_RPOOL_NAME]);
+/// Export the given ZFS pools, in order.
+///
+/// Only pools this run created are passed in: exporting by a fixed name list
+/// could take a pool of the same name that belongs to the host. A pool that
+/// stays imported on the live system is also recorded there as in use, and
+/// the installed system then has to force-import it, so a failed export
+/// fails the install.
+pub fn export_zfs_pools(cmd: &CommandRunner, pools: &[String]) -> Result<()> {
+    for pool in pools {
+        info!("Exporting ZFS pool {}", pool);
+        cmd.run("zpool", &["export", pool]).map_err(|e| {
+            DeploytixError::FilesystemError(format!("Failed to export ZFS pool {}: {}", pool, e))
+        })?;
+    }
     Ok(())
+}
+
+/// The names of the ZFS pools currently imported on this host.
+///
+/// Empty when `zpool` is not installed or the module is not loaded: then no
+/// pool can be imported either.
+pub fn imported_zfs_pools() -> Vec<String> {
+    std::process::Command::new("zpool")
+        .args(["list", "-H", "-o", "name"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether `path` is already a btrfs subvolume.
@@ -641,12 +692,7 @@ pub fn mount_btrfs_subvolumes(
 
     // Sort subvolumes by mount point depth (root first)
     let mut sorted_subvolumes = subvolumes.to_vec();
-    sorted_subvolumes.sort_by(|a, b| {
-        a.mount_point
-            .matches('/')
-            .count()
-            .cmp(&b.mount_point.matches('/').count())
-    });
+    sorted_subvolumes.sort_by_key(|sv| crate::disk::layouts::mount_depth(&sv.mount_point));
 
     for sv in &sorted_subvolumes {
         let target = format!("{}{}", install_root, sv.mount_point);
@@ -669,6 +715,118 @@ pub fn mount_btrfs_subvolumes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DeploymentConfig;
+    use crate::disk::layouts::{compute_layout_from_config, ZFS_DATA_LABEL};
+    use crate::utils::command::{recorded_commands, recording_dry_run};
+
+    fn zfs_disk(boot: Filesystem) -> crate::config::DiskConfig {
+        let mut c = DeploymentConfig::sample();
+        c.disk.filesystem = Filesystem::Zfs;
+        c.disk.boot_filesystem = boot;
+        c.disk.encryption = false;
+        c.disk.use_lvm_thin = false;
+        c.disk.use_subvolumes = false;
+        c.disk.partitions = crate::config::default_partitions();
+        c.disk
+    }
+
+    #[test]
+    fn zfs_datasets_follow_the_configured_mount_points() {
+        let ds = zfs_datasets(["/", "/usr", "/var", "/home"]);
+        let pairs: Vec<(&str, &str)> = ds
+            .iter()
+            .map(|d| (d.name.as_str(), d.mount_point.as_str()))
+            .collect();
+        assert_eq!(pairs[0], ("rpool/ROOT", "/"));
+        for expected in [
+            ("rpool/usr", "/usr"),
+            ("rpool/var", "/var"),
+            ("rpool/home", "/home"),
+            ("rpool/var/log", "/var/log"),
+        ] {
+            assert!(
+                pairs.contains(&expected),
+                "{expected:?} missing from {pairs:?}"
+            );
+        }
+        // Parents before children.
+        let var = pairs.iter().position(|p| p.1 == "/var").unwrap();
+        let log = pairs.iter().position(|p| p.1 == "/var/log").unwrap();
+        assert!(var < log);
+    }
+
+    #[test]
+    fn root_only_zfs_gets_only_the_root_dataset() {
+        let ds = zfs_datasets(["/"]);
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].name, ZFS_ROOT_DATASET);
+    }
+
+    /// The regression: every data partition was `zpool create`d under its own
+    /// label (ROOT, USR, VAR, HOME) and those pools stayed imported, so the
+    /// mount step's `zpool create rpool` on ROOT's vdev failed.
+    #[test]
+    fn formatting_a_zfs_layout_creates_no_data_pools() {
+        let disk = zfs_disk(Filesystem::Ext4);
+        let layout = compute_layout_from_config(&disk, 100 * 1024).unwrap();
+        let (cmd, rx) = recording_dry_run();
+        format_all_partitions(
+            &cmd,
+            "/dev/sdz",
+            &layout,
+            &Filesystem::Zfs,
+            &Filesystem::Ext4,
+        )
+        .unwrap();
+        let cmds = recorded_commands(&rx);
+        assert!(
+            !cmds.iter().any(|c| c.starts_with("zpool create")),
+            "{cmds:#?}"
+        );
+        assert!(cmds.iter().any(|c| c.starts_with("mkfs.vfat")));
+        assert!(cmds
+            .iter()
+            .any(|c| c.starts_with("mkfs.ext4") && c.contains("BOOT")));
+    }
+
+    #[test]
+    fn a_zfs_boot_creates_the_boot_pool_once_and_nothing_else() {
+        let disk = zfs_disk(Filesystem::Zfs);
+        let layout = compute_layout_from_config(&disk, 100 * 1024).unwrap();
+        let (cmd, rx) = recording_dry_run();
+        format_all_partitions(
+            &cmd,
+            "/dev/sdz",
+            &layout,
+            &Filesystem::Zfs,
+            &Filesystem::Zfs,
+        )
+        .unwrap();
+        let creates: Vec<String> = recorded_commands(&rx)
+            .into_iter()
+            .filter(|c| c.starts_with("zpool create"))
+            .collect();
+        assert_eq!(creates.len(), 1, "{creates:#?}");
+        assert!(creates[0].contains(ZFS_BPOOL_NAME));
+    }
+
+    #[test]
+    fn the_zfs_layout_has_one_data_partition_spanning_the_rest() {
+        let disk = zfs_disk(Filesystem::Ext4);
+        let layout = compute_layout_from_config(&disk, 100 * 1024).unwrap();
+        let data: Vec<_> = layout
+            .partitions
+            .iter()
+            .filter(|p| !p.is_efi && !p.is_boot_fs && !p.is_swap)
+            .collect();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0].name, ZFS_DATA_LABEL);
+        assert_eq!(
+            data[0].size_mib, 0,
+            "the pool takes the remainder of the disk"
+        );
+        assert!(!layout.uses_subvolumes());
+    }
 
     /// The probe must answer "not a subvolume" rather than panicking or
     /// erroring for anything that is not one — a plain directory, a missing

@@ -1280,11 +1280,10 @@ pub fn install_autostart_entries(
     fs::create_dir_all(&bin_dir)?;
     fs::create_dir_all(&autostart_dir)?;
 
-    // Deploy audio-startup script
+    // Deploy audio-startup script — preserved like the .desktop entries on a
+    // recovery install, where the user's own copy may have been edited.
     let script_path = format!("{}/audio-startup", bin_dir);
-    fs::write(&script_path, AUDIO_STARTUP_SCRIPT)?;
-    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
-    info!("  Installed ~/.local/bin/audio-startup");
+    write_user_file_preserving(config, &script_path, AUDIO_STARTUP_SCRIPT, 0o755)?;
 
     // Deploy audio-startup.desktop
     let audio_desktop = format!(
@@ -2456,6 +2455,28 @@ fn write_evdevhook2_service(
 #[cfg(test)]
 mod hhd_patch_tests {
     use super::*;
+
+    /// A recovery install keeps the user's own audio-startup script, as it
+    /// already did for the .desktop entries next to it.
+    #[test]
+    fn a_preserved_home_keeps_its_audio_startup_script() {
+        let dir = std::env::temp_dir().join(format!("deploytix-audio-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audio-startup");
+        fs::write(&path, "# the user's own\n").unwrap();
+        let path_str = path.to_str().unwrap();
+
+        let mut cfg = DeploymentConfig::sample();
+        cfg.disk.recovery.reuse_home = true;
+        write_user_file_preserving(&cfg, path_str, AUDIO_STARTUP_SCRIPT, 0o755).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# the user's own\n");
+
+        cfg.disk.recovery.reuse_home = false;
+        write_user_file_preserving(&cfg, path_str, AUDIO_STARTUP_SCRIPT, 0o755).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), AUDIO_STARTUP_SCRIPT);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// hhd-dev/hhd#340: on a Legion Go 2 the touchpad node reports BTN_TOUCH,
     /// not BTN_MOUSE, so hhd matched nothing and — with required=True — restarted

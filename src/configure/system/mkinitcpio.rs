@@ -79,8 +79,10 @@ pub fn construct_modules(config: &DeploymentConfig) -> Vec<String> {
 /// Construct the HOOKS array based on configuration.
 ///
 /// Hook selection is feature-driven, not layout-driven:
-/// - `encryption` → `lvm2` + either `encrypt` (single LUKS) or `crypttab-unlock` + `mountcrypt` (multi-LUKS)
-/// - `use_lvm_thin` → `lvm2` hook (already added by encryption or standalone)
+/// - multi-LUKS → `lvm2` + `crypttab-unlock` + `mountcrypt`
+/// - `use_lvm_thin` → `lvm2`, after `encrypt` (and `crypttab-unlock`) when the
+///   PV is inside a LUKS container: LVM cannot activate a volume group whose
+///   physical volume is still sealed
 /// - `boot_encryption` → `crypttab-unlock` (if not already added)
 /// - `btrfs` → `btrfs` hook
 pub fn construct_hooks(config: &DeploymentConfig) -> Vec<String> {
@@ -103,12 +105,10 @@ pub fn construct_hooks(config: &DeploymentConfig) -> Vec<String> {
         "consolefont".to_string(),
     ]);
 
-    // lvm2 hook provides device-mapper support required by encryption and LVM
-    if uses_encryption || uses_lvm_thin {
-        hooks.push("lvm2".to_string());
-    }
-
     if uses_multi_luks {
+        // lvm2 brings the device-mapper udev rules the unlock hooks rely on;
+        // there is no volume group to activate on this path.
+        hooks.push("lvm2".to_string());
         // Multi-LUKS: custom hooks handle encryption and mounting
         hooks.push("crypttab-unlock".to_string());
         hooks.push("mountcrypt".to_string());
@@ -131,6 +131,11 @@ pub fn construct_hooks(config: &DeploymentConfig) -> Vec<String> {
         if config.disk.boot_encryption {
             hooks.push("crypttab-unlock".to_string());
         }
+        // The VG's PV is Crypt-LVM when encrypted, so the volume group can
+        // only be activated once the containers above are open. Run before
+        // them, `vgchange --sysinit -a ay` found nothing and verity-ab then
+        // timed out waiting for root_a/root_b.
+        hooks.push("lvm2".to_string());
         hooks.push("verity-ab".to_string());
         // As with mountcrypt above: verity-ab replaces `filesystems`, so the
         // stock `resume` hook has nothing to anchor to and would run too late.
@@ -147,6 +152,9 @@ pub fn construct_hooks(config: &DeploymentConfig) -> Vec<String> {
         if config.disk.boot_encryption {
             hooks.push("crypttab-unlock".to_string());
         }
+
+        // After the unlock hooks: on LVM-on-LUKS the PV is inside Crypt-LVM.
+        hooks.push("lvm2".to_string());
 
         // Filesystem-specific hooks
         if config.disk.filesystem == Filesystem::Btrfs {
@@ -190,14 +198,10 @@ pub fn construct_hooks(config: &DeploymentConfig) -> Vec<String> {
 
         // Separate /usr mount (partition or btrfs subvolume) requires the
         // usr hook so initramfs mounts /usr before attempting to exec /sbin/init.
-        let has_usr_partition = config
-            .disk
-            .partitions
-            .iter()
-            .any(|p| p.mount_point == "/usr");
-        let has_usr_subvolume =
-            config.disk.use_subvolumes && config.disk.filesystem == Filesystem::Btrfs;
-        if has_usr_partition || has_usr_subvolume {
+        // Decided by the layout itself: a root-only btrfs layout always gets
+        // @usr, whatever `use_subvolumes` says, and the hook used to follow
+        // the flag — so the default sample config booted with an empty /usr.
+        if crate::disk::layouts::separate_usr(&config.disk) {
             hooks.push("usr".to_string());
         }
 
@@ -224,27 +228,44 @@ pub fn construct_binaries(config: &DeploymentConfig) -> Vec<String> {
     binaries
 }
 
+/// The LUKS volumes a multi-volume install creates a keyfile for, by volume
+/// name: every partition entry that is encrypted, named the way
+/// `setup_multi_volume_encryption` names its container.
+pub fn multi_luks_volume_names(config: &DeploymentConfig) -> Vec<String> {
+    config
+        .disk
+        .partitions
+        .iter()
+        .filter(|p| p.is_encrypted(config.disk.encryption))
+        .map(|p| {
+            crate::disk::layouts::luks_volume_name_for(Some(&p.mount_point), &p.effective_label())
+        })
+        .collect()
+}
+
 /// Construct FILES array.
 ///
-/// Includes crypttab and keyfiles in the initramfs whenever encryption is enabled,
-/// regardless of the chosen layout.
+/// Multi-volume LUKS: `/etc/crypttab` and exactly the keyfiles the install
+/// creates — one per encrypted volume, plus `/boot`'s when it is LUKS1.
+/// mkinitcpio fails the whole image when a listed file is missing, so the old
+/// fixed list (`cryptroot`, `cryptusr`, `cryptvar`, `crypthome`) broke a
+/// root-only layout at the final `mkinitcpio -P`, after the disk was wiped,
+/// and left any extra volume's key out of the initramfs.
 pub fn construct_files(config: &DeploymentConfig) -> Vec<String> {
+    use crate::configure::keyfiles::keyfile_path;
+
     let uses_lvm_thin = config.disk.use_lvm_thin;
     let uses_multi_luks = config.disk.encryption && !uses_lvm_thin;
 
     let mut files = Vec::new();
 
-    // Multi-LUKS: include crypttab and per-volume keyfiles
     if uses_multi_luks {
         files.push("/etc/crypttab".to_string());
-
-        files.push("/etc/cryptsetup-keys.d/cryptroot.key".to_string());
-        files.push("/etc/cryptsetup-keys.d/cryptusr.key".to_string());
-        files.push("/etc/cryptsetup-keys.d/cryptvar.key".to_string());
-        files.push("/etc/cryptsetup-keys.d/crypthome.key".to_string());
-
+        for name in multi_luks_volume_names(config) {
+            files.push(keyfile_path(&name));
+        }
         if config.disk.boot_encryption {
-            files.push("/etc/cryptsetup-keys.d/cryptboot.key".to_string());
+            files.push(keyfile_path("Boot"));
         }
     }
 
@@ -253,27 +274,6 @@ pub fn construct_files(config: &DeploymentConfig) -> Vec<String> {
         files.push("/etc/cryptsetup-keys.d/cryptlvm.key".to_string());
         files.push("/etc/crypttab".to_string());
         files.push("/etc/cryptsetup-keys.d/cryptboot.key".to_string());
-    }
-
-    files
-}
-
-/// Construct FILES array with dynamic keyfile paths
-#[allow(dead_code)]
-pub fn construct_files_with_keyfiles(
-    config: &DeploymentConfig,
-    keyfile_paths: &[String],
-) -> Vec<String> {
-    let mut files = Vec::new();
-
-    // Include /etc/crypttab in the initramfs
-    if config.disk.encryption {
-        files.push("/etc/crypttab".to_string());
-
-        // Include all provided keyfiles
-        for keyfile in keyfile_paths {
-            files.push(keyfile.clone());
-        }
     }
 
     files
@@ -395,16 +395,17 @@ mod tests {
     fn lvm_ab_uses_verity_hook_and_dm_verity_module() {
         let cfg = config_lvm_ab(true);
         let hooks = construct_hooks(&cfg);
-        // Custom verity-ab handler replaces filesystems/usr, after lvm2 + encrypt.
+        // Custom verity-ab handler replaces filesystems/usr, after encrypt + lvm2.
         assert!(hooks.contains(&"lvm2".to_string()));
         assert!(hooks.contains(&"encrypt".to_string()));
         assert!(hooks.contains(&"verity-ab".to_string()));
         assert!(!hooks.contains(&"filesystems".to_string()));
         assert!(!hooks.contains(&"usr".to_string()));
-        // lvm2 and encrypt must precede verity-ab.
-        let vpos = hooks.iter().position(|h| h == "verity-ab").unwrap();
-        assert!(hooks.iter().position(|h| h == "lvm2").unwrap() < vpos);
-        assert!(hooks.iter().position(|h| h == "encrypt").unwrap() < vpos);
+        // encrypt opens the PV, lvm2 activates the VG on it, verity-ab opens
+        // the slot LV: in that order.
+        let pos = |h: &str| hooks.iter().position(|x| x == h).unwrap();
+        assert!(pos("encrypt") < pos("lvm2"), "{hooks:?}");
+        assert!(pos("lvm2") < pos("verity-ab"), "{hooks:?}");
 
         let modules = construct_modules(&cfg);
         assert!(modules.contains(&"dm_verity".to_string()));
@@ -533,6 +534,101 @@ mod tests {
         assert!(files.contains(&"/etc/cryptsetup-keys.d/crypthome.key".to_string()));
     }
 
+    /// The regression: FILES always listed the four stock keyfiles, and
+    /// mkinitcpio fails the image when one is missing.
+    #[test]
+    fn btrfs_without_any_separate_usr_has_no_usr_hook() {
+        let mut cfg = config_encrypted(false);
+        cfg.disk.filesystem = Filesystem::Btrfs;
+        cfg.disk.use_subvolumes = true;
+        cfg.disk.partitions.retain(|p| p.mount_point != "/usr");
+        assert!(!construct_hooks(&cfg).contains(&"usr".to_string()));
+    }
+
+    #[test]
+    fn a_root_only_btrfs_layout_gets_the_usr_hook_whatever_use_subvolumes_says() {
+        for use_subvolumes in [false, true] {
+            let mut cfg = config_encrypted(false);
+            cfg.disk.filesystem = Filesystem::Btrfs;
+            cfg.disk.use_subvolumes = use_subvolumes;
+            cfg.disk.partitions.retain(|p| p.mount_point == "/");
+            let layout =
+                crate::disk::layouts::compute_layout_from_config(&cfg.disk, 100 * 1024).unwrap();
+            assert!(
+                layout
+                    .subvolumes
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.mount_point == "/usr"),
+                "the layout creates @usr"
+            );
+            assert!(
+                construct_hooks(&cfg).contains(&"usr".to_string()),
+                "use_subvolumes = {use_subvolumes}"
+            );
+        }
+    }
+
+    #[test]
+    fn root_only_multi_luks_lists_only_the_root_keyfile() {
+        let mut cfg = config_encrypted(true);
+        cfg.disk.partitions.retain(|p| p.mount_point == "/");
+        let files = construct_files(&cfg);
+        assert_eq!(
+            files,
+            vec!["/etc/crypttab", "/etc/cryptsetup-keys.d/cryptroot.key"]
+        );
+    }
+
+    #[test]
+    fn an_extra_volume_lists_its_own_keyfile() {
+        let mut cfg = config_encrypted(true);
+        cfg.disk.partitions.retain(|p| p.mount_point == "/");
+        cfg.disk
+            .partitions
+            .push(crate::config::CustomPartitionEntry {
+                mount_point: "/opt".into(),
+                label: None,
+                size_mib: 4096,
+                encryption: None,
+            });
+        let files = construct_files(&cfg);
+        assert!(
+            files.contains(&"/etc/cryptsetup-keys.d/cryptopt.key".to_string()),
+            "{files:?}"
+        );
+        assert!(!files.contains(&"/etc/cryptsetup-keys.d/cryptusr.key".to_string()));
+    }
+
+    #[test]
+    fn keyfiles_follow_the_mount_point_not_the_label() {
+        let mut cfg = config_encrypted(true);
+        for p in cfg.disk.partitions.iter_mut() {
+            match p.mount_point.as_str() {
+                "/" => p.label = Some("System".into()),
+                "/home" => p.label = Some("USERS".into()),
+                _ => {}
+            }
+        }
+        let files = construct_files(&cfg);
+        assert!(files.contains(&"/etc/cryptsetup-keys.d/cryptroot.key".to_string()));
+        assert!(files.contains(&"/etc/cryptsetup-keys.d/crypthome.key".to_string()));
+    }
+
+    #[test]
+    fn a_volume_that_opts_out_has_no_keyfile() {
+        let mut cfg = config_encrypted(true);
+        cfg.disk
+            .partitions
+            .iter_mut()
+            .find(|p| p.mount_point == "/home")
+            .unwrap()
+            .encryption = Some(false);
+        let files = construct_files(&cfg);
+        assert!(!files.contains(&"/etc/cryptsetup-keys.d/crypthome.key".to_string()));
+    }
+
     #[test]
     fn encrypted_boot_encryption_includes_boot_keyfile() {
         let mut cfg = config_encrypted(true);
@@ -589,6 +685,27 @@ mod tests {
             !hooks.contains(&"crypttab-unlock".to_string()),
             "LVM thin without boot encryption should not include crypttab-unlock"
         );
+        let pos = |h: &str| hooks.iter().position(|x| x == h).unwrap();
+        assert!(
+            pos("encrypt") < pos("lvm2"),
+            "the VG is inside Crypt-LVM: encrypt must run before lvm2: {hooks:?}"
+        );
+        assert!(pos("lvm2") < pos("filesystems"), "{hooks:?}");
+    }
+
+    #[test]
+    fn lvm_on_luks_unlocks_every_container_before_lvm2() {
+        for ab in [false, true] {
+            let mut cfg = config_encrypted(true);
+            cfg.disk.use_lvm_thin = true;
+            cfg.disk.boot_encryption = true;
+            cfg.packages.immutable_root = ab;
+            cfg.packages.install_grub_btrfs = false;
+            let hooks = construct_hooks(&cfg);
+            let pos = |h: &str| hooks.iter().position(|x| x == h).unwrap();
+            assert!(pos("encrypt") < pos("lvm2"), "ab={ab}: {hooks:?}");
+            assert!(pos("crypttab-unlock") < pos("lvm2"), "ab={ab}: {hooks:?}");
+        }
     }
 
     #[test]
@@ -654,8 +771,10 @@ mod tests {
         let mut cfg = config_encrypted(false);
         cfg.disk.filesystem = Filesystem::Btrfs;
         cfg.disk.use_subvolumes = true;
-        // No explicit /usr partition — /usr comes from the @usr subvolume
-        cfg.disk.partitions.retain(|p| p.mount_point != "/usr");
+        // Root-only: the layout puts @usr on the root partition. (With other
+        // data partitions but no /usr one, no @usr exists — /usr is inside @
+        // — and there is nothing for the hook to mount.)
+        cfg.disk.partitions.retain(|p| p.mount_point == "/");
         let hooks = construct_hooks(&cfg);
         assert!(
             hooks.contains(&"usr".to_string()),

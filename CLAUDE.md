@@ -87,8 +87,10 @@ Every transaction regenerates the initramfs through `immutable::rebuild_initramf
 
 **Swap**: three modes — `partition`, `file_zram` (ZRAM + on-disk swap file),
 `zram_only`. The swap file's path is layout-dependent: `/swap/swapfile`
-normally, `/var/swap/swapfile` on an immutable root (`/` is read-only, and on
-btrfs a snapshot invalidates the physical extents `resume_offset=` names). Its
+normally, `/var/swap/swapfile` on an immutable root or whenever grub-btrfs
+snapshots a btrfs `/` (`/` is read-only, btrfs cannot snapshot a subvolume
+holding an active swap file, and a snapshot invalidates the physical extents
+`resume_offset=` names). Its
 allocation is filesystem-dependent — `btrfs filesystem mkswapfile` on btrfs,
 `fallocate` on ext, `dd` everywhere else, because `swapon` rejects the unwritten
 extents `fallocate` leaves on XFS and F2FS. See `docs/SWAP_AUDIT.md`.

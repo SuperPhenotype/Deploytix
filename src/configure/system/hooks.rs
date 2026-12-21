@@ -1,7 +1,12 @@
 //! Custom mkinitcpio hook generation
 
 use crate::config::{DeploymentConfig, Filesystem};
-use crate::disk::layouts::{is_root_partition, multi_volume_subvolumes, ComputedLayout};
+#[cfg(test)]
+use crate::disk::layouts::multi_volume_subvolumes;
+use crate::disk::layouts::{
+    data_mount_point, is_root_partition, luks_volume_name, mount_depth, volume_subvolumes,
+    ComputedLayout, SubvolumeDef,
+};
 use crate::utils::command::CommandRunner;
 use crate::utils::error::Result;
 use std::fs;
@@ -480,12 +485,24 @@ build() {
 fn generate_mountcrypt_hook(config: &DeploymentConfig, layout: &ComputedLayout) -> GeneratedHook {
     let boot_mapper_name = &config.disk.luks_boot_mapper_name;
 
-    // Collect encrypted data partitions from layout (non-EFI, non-boot, non-swap, is_luks)
-    let luks_data_parts: Vec<&crate::disk::layouts::PartitionDef> = layout
+    // Collect encrypted data partitions from layout (non-EFI, non-boot,
+    // non-swap, is_luks), parents first. A volume that opted out of
+    // encryption is not here: it is mounted from fstab after switch_root.
+    let mut luks_data_parts: Vec<&crate::disk::layouts::PartitionDef> = layout
         .partitions
         .iter()
         .filter(|p| p.is_luks && !p.is_efi && !p.is_boot_fs && !p.is_swap && !p.is_bios_boot)
         .collect();
+    luks_data_parts.sort_by_key(|p| mount_depth(data_mount_point(p).as_deref().unwrap_or("/")));
+
+    // The root volume's subvolume plan: `@` alone, or the whole standard set
+    // when `/` is the only volume. `@` is always the one mounted at `/`.
+    let root_plan = volume_subvolumes(layout, "/");
+    let root_svol: SubvolumeDef = root_plan
+        .iter()
+        .find(|sv| sv.mount_point == "/")
+        .cloned()
+        .unwrap_or_else(|| root_plan[0].clone());
 
     // Boot mount options: include subvol=@boot when boot filesystem is btrfs
     let boot_extra_opts = if config.disk.boot_filesystem == Filesystem::Btrfs {
@@ -541,7 +558,6 @@ fn generate_mountcrypt_hook(config: &DeploymentConfig, layout: &ComputedLayout) 
             // menu entries override rootflags=...,subvol=<path>, and honouring
             // it here is what makes those entries boot the selected snapshot
             // instead of the live subvolume.
-            let root_svols = multi_volume_subvolumes("Root");
             volume_mounts.push_str(&format!(
                 r#"    # Resolve root subvol from cmdline (snapshot booting support)
     local root_subvol
@@ -561,8 +577,8 @@ fn generate_mountcrypt_hook(config: &DeploymentConfig, layout: &ComputedLayout) 
         return 1
     fi
 "#,
-                sv_name = root_svols[0].name,
-                sv_opts = root_svols[0].mount_options,
+                sv_name = root_svol.name,
+                sv_opts = root_svol.mount_options,
                 ro_suffix = ro_suffix,
             ));
 
@@ -580,7 +596,7 @@ fn generate_mountcrypt_hook(config: &DeploymentConfig, layout: &ComputedLayout) 
             // `immutable_writable_paths` in `install/fstab.rs`).
             let overlay_guard = format!(
                 "case \"$root_subvol\" in {root}|{sets}/*) false ;; *) true ;; esac",
-                root = root_svols[0].name,
+                root = root_svol.name,
                 sets = crate::immutable::snapshot::SETS_DIR,
             );
             // Immutable model: once the overlay is active, resolve the paired
@@ -596,14 +612,7 @@ fn generate_mountcrypt_hook(config: &DeploymentConfig, layout: &ComputedLayout) 
             let usr_device = luks_data_parts
                 .iter()
                 .find(|p| p.mount_point.as_deref() == Some("/usr"))
-                .map(|p| {
-                    let mut c = p.name.chars();
-                    let title = match c.next() {
-                        None => String::new(),
-                        Some(f) => f.to_uppercase().to_string() + &c.as_str().to_lowercase(),
-                    };
-                    format!("/dev/mapper/Crypt-{}", title)
-                })
+                .map(|p| format!("/dev/mapper/Crypt-{}", luks_volume_name(p)))
                 .unwrap_or_else(|| "/dev/mapper/Crypt-Root".to_string());
             let etc_mount = if immutable {
                 format!(
@@ -707,27 +716,51 @@ fn generate_mountcrypt_hook(config: &DeploymentConfig, layout: &ComputedLayout) 
         }
     }
 
-    // Remaining encrypted volumes
+    // The root volume's other subvolumes: when `/` is the only volume, @usr,
+    // @var, @log and @home live on Crypt-Root too, and /usr at least has to
+    // be mounted before init runs. They used to be created by the layout and
+    // then never mounted, so /usr was empty at switch_root.
+    if has_root && use_subvolumes {
+        for sv in root_plan.iter().filter(|sv| sv.mount_point != "/") {
+            if immutable && sv.mount_point == "/usr" {
+                continue; // mounted from the boot marker above
+            }
+            let (severity, fail_action) = if sv.mount_point == "/usr" {
+                ("ERROR", "        ret=1")
+            } else {
+                ("WARNING", "")
+            };
+            volume_mounts.push_str(&format!(
+                r#"
+    # Mount {mp} (subvol={sv_name}, on the root volume)
+    echo "[mountcrypt] === Mounting {mp} ==="
+    if ! mount_volume "/dev/mapper/Crypt-Root" "$new_root{mp}" "{name}" "subvol={sv_name},{sv_opts}"; then
+        echo "[mountcrypt] {severity}: Failed to mount {mp}" >&2
+{fail_action}
+    fi
+"#,
+                mp = sv.mount_point,
+                sv_name = sv.name,
+                sv_opts = sv.mount_options,
+                name = sv.name.trim_start_matches('@'),
+            ));
+        }
+    }
+
+    // Remaining encrypted volumes, named and placed by mount point.
     for part in &luks_data_parts {
         if is_root_partition(part) {
             continue; // Already handled above
         }
-        let mp = match part.mount_point.as_deref() {
+        let mp_owned = match data_mount_point(part) {
             Some(mp) => mp,
             None => continue,
         };
-        // Title-case the partition name for the mapper device
-        let title = {
-            let mut c = part.name.chars();
-            match c.next() {
-                None => String::new(),
-                Some(first) => first.to_uppercase().to_string() + &c.as_str().to_lowercase(),
-            }
-        };
-        let mapper = format!("Crypt-{}", title);
+        let mp = mp_owned.as_str();
+        let mapper = format!("Crypt-{}", luks_volume_name(part));
 
         if use_subvolumes {
-            let svols = multi_volume_subvolumes(&title);
+            let svols = volume_subvolumes(layout, mp);
             for sv in &svols {
                 // Immutable model: /usr is mounted from the boot marker (ro) in
                 // the pairing block above, so skip it in this generic loop.
@@ -792,7 +825,6 @@ fn generate_mountcrypt_hook(config: &DeploymentConfig, layout: &ComputedLayout) 
     // resolve_root_subvol is only emitted (and used) when root is mounted from
     // a btrfs subvolume; plain-filesystem roots ignore rootflags entirely.
     let resolve_fn = if use_subvolumes && has_root {
-        let root_svols = multi_volume_subvolumes("Root");
         format!(
             r#"# Resolve the root subvolume from /proc/cmdline.
 # Honours rootflags=subvol=<path>; last occurrence wins (matching kernel
@@ -827,7 +859,7 @@ resolve_root_subvol() {{
 }}
 
 "#,
-            default = root_svols[0].name,
+            default = root_svol.name,
         )
     } else {
         String::new()
@@ -837,15 +869,8 @@ resolve_root_subvol() {{
     let volume_list: Vec<String> = luks_data_parts
         .iter()
         .map(|p| {
-            let mp = p.mount_point.as_deref().unwrap_or("-");
-            let title = {
-                let mut c = p.name.chars();
-                match c.next() {
-                    None => String::new(),
-                    Some(first) => first.to_uppercase().to_string() + &c.as_str().to_lowercase(),
-                }
-            };
-            format!("#   - Crypt-{} -> {}", title, mp)
+            let mp = data_mount_point(p).unwrap_or_else(|| "-".to_string());
+            format!("#   - Crypt-{} -> {}", luks_volume_name(p), mp)
         })
         .collect();
     let volume_comment = volume_list.join("\n");
@@ -1598,6 +1623,73 @@ mod tests {
         );
     }
 
+    fn layout_from(
+        cfg: &mut DeploymentConfig,
+        labels: &[(&str, &str)],
+        keep: Option<&[&str]>,
+    ) -> ComputedLayout {
+        cfg.disk.partitions = crate::config::default_partitions();
+        if let Some(keep) = keep {
+            cfg.disk
+                .partitions
+                .retain(|p| keep.contains(&p.mount_point.as_str()));
+        }
+        for (mp, label) in labels {
+            cfg.disk
+                .partitions
+                .iter_mut()
+                .find(|p| p.mount_point == *mp)
+                .unwrap()
+                .label = Some(label.to_string());
+        }
+        crate::disk::layouts::compute_layout_from_config(&cfg.disk, 200 * 1024).unwrap()
+    }
+
+    /// Labels do not decide where a volume is mounted at boot, nor what its
+    /// mapper is called: `/` is Crypt-Root and `/home` Crypt-Home whatever
+    /// they are labelled.
+    #[test]
+    fn mountcrypt_names_and_places_volumes_by_mount_point() {
+        for fs in [Filesystem::Ext4, Filesystem::Btrfs] {
+            let mut cfg = config_encrypted(true);
+            cfg.disk.filesystem = fs.clone();
+            cfg.packages.install_grub_btrfs = false;
+            cfg.packages.immutable_root = false;
+            let layout = layout_from(&mut cfg, &[("/", "System"), ("/home", "USERS")], None);
+            let hook = generate_mountcrypt_hook(&cfg, &layout).hook_content;
+            assert!(
+                hook.contains("mount_volume \"/dev/mapper/Crypt-Root\" \"$new_root\""),
+                "{fs:?}"
+            );
+            assert!(
+                hook.contains("mount_volume \"/dev/mapper/Crypt-Home\" \"$new_root/home\""),
+                "{fs:?}:\n{hook}"
+            );
+            assert!(
+                !hook.contains("Crypt-Users") && !hook.contains("Crypt-System"),
+                "{fs:?}"
+            );
+        }
+    }
+
+    /// Root-only encrypted btrfs puts @usr on Crypt-Root; it has to be
+    /// mounted before init runs.
+    #[test]
+    fn mountcrypt_mounts_the_root_volumes_usr_on_a_root_only_layout() {
+        let mut cfg = config_encrypted(true);
+        cfg.disk.filesystem = Filesystem::Btrfs;
+        cfg.packages.install_grub_btrfs = false;
+        cfg.packages.immutable_root = false;
+        let layout = layout_from(&mut cfg, &[], Some(&["/"]));
+        let hook = generate_mountcrypt_hook(&cfg, &layout).hook_content;
+        assert!(
+            hook.contains(
+                "mount_volume \"/dev/mapper/Crypt-Root\" \"$new_root/usr\" \"usr\" \"subvol=@usr,"
+            ),
+            "{hook}"
+        );
+    }
+
     #[test]
     fn mountcrypt_hook_encrypted_boot() {
         let mut cfg = config_encrypted(true);
@@ -1807,7 +1899,7 @@ mod tests {
         // Root is mounted read-only.
         assert!(
             hook.hook_content
-                .contains("subvol=${root_subvol},defaults,noatime,compress=zstd,ro"),
+                .contains("subvol=${root_subvol},noatime,compress=zstd,ro"),
             "immutable root must be mounted read-only"
         );
         // The pairing marker is consulted to resolve /usr and /etc subvols.

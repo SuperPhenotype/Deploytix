@@ -140,6 +140,8 @@ fn encryption_section(
     }
 }
 
+use crate::config::MAX_THIN_POOL_PERCENT;
+
 fn lvm_section(
     ui: &mut Ui,
     use_lvm_thin: &mut bool,
@@ -170,7 +172,9 @@ fn lvm_section(
 
         ui.horizontal(|ui| {
             ui.label("Thin Pool Size (% of VG):");
-            ui.add(egui::Slider::new(pool_percent, 50..=100).suffix("%"));
+            // At most 99: the pool's metadata LV is allocated from the same VG,
+            // so a pool over 100% of it cannot be created.
+            ui.add(egui::Slider::new(pool_percent, 50..=MAX_THIN_POOL_PERCENT).suffix("%"));
         });
         ui.add_space(theme::SPACING_XS);
 

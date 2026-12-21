@@ -4,8 +4,8 @@ use crate::config::{Filesystem, SwapType};
 use crate::configure::encryption::LuksContainer;
 use crate::configure::swap::swap_file_fstab_entry;
 use crate::disk::detection::partition_path;
-use crate::disk::formatting::{get_partition_uuid, ZFS_BOOT_DATASET, ZFS_DATASETS};
-use crate::disk::layouts::{mount_point_to_subvol_name, multi_volume_subvolumes, ComputedLayout};
+use crate::disk::formatting::{get_partition_uuid, ZfsDataset, ZFS_BOOT_DATASET};
+use crate::disk::layouts::ComputedLayout;
 use crate::disk::lvm::{lv_path, ThinVolumeDef};
 use crate::utils::command::CommandRunner;
 use crate::utils::error::Result;
@@ -21,7 +21,7 @@ use tracing::info;
 fn boot_fs_fstab_entry(boot_filesystem: &Filesystem) -> (&'static str, &'static str, u8) {
     match boot_filesystem {
         Filesystem::Ext4 => ("ext4", "defaults,noatime", 0),
-        Filesystem::Btrfs => ("btrfs", "subvol=@boot,defaults,noatime,compress=zstd", 0),
+        Filesystem::Btrfs => ("btrfs", "subvol=@boot,noatime,compress=zstd", 0),
         Filesystem::Xfs => ("xfs", "defaults,noatime", 0),
         Filesystem::F2fs => ("f2fs", "defaults,noatime", 0),
         Filesystem::Zfs => ("zfs", "zfsutil,defaults,noatime", 0),
@@ -50,25 +50,11 @@ fn fsck_pass(filesystem: &Filesystem, mount_point: &str) -> u8 {
 /// data partition.
 fn fs_fstab_entry(filesystem: &Filesystem) -> (&'static str, &'static str) {
     match filesystem {
-        Filesystem::Btrfs => ("btrfs", "defaults,noatime,compress=zstd"),
+        Filesystem::Btrfs => ("btrfs", "noatime,compress=zstd"),
         Filesystem::Ext4 => ("ext4", "defaults,noatime"),
         Filesystem::Xfs => ("xfs", "defaults,noatime"),
         Filesystem::F2fs => ("f2fs", "defaults,noatime"),
         Filesystem::Zfs => ("zfs", "zfsutil,defaults,noatime"),
-    }
-}
-
-/// Append standard ZFS dataset fstab entries.
-///
-/// ZFS datasets with `mountpoint=legacy` are referenced by dataset name
-/// (e.g., `rpool/ROOT`) rather than by UUID.
-fn append_zfs_dataset_entries(content: &mut String) {
-    for (ds, mp) in ZFS_DATASETS {
-        let pass = 0; // ZFS handles its own fsck; pass is always 0
-        content.push_str(&format!(
-            "{}  {}  zfs  zfsutil,defaults,noatime  0  {}\n",
-            ds, mp, pass
-        ));
     }
 }
 
@@ -129,58 +115,35 @@ pub fn generate_fstab(
     fstab_content.push_str("#\n");
     fstab_content.push_str("# <file system> <mount point> <type> <options> <dump> <pass>\n\n");
 
-    // ZFS data filesystem: use dataset names instead of partition UUIDs
-    if *filesystem == Filesystem::Zfs {
-        append_zfs_dataset_entries(&mut fstab_content);
+    for part in &layout.partitions {
+        let part_path = partition_path(device, part.number);
+        let uuid = get_partition_uuid(&part_path)?;
 
-        // EFI and swap still use UUIDs
-        for part in &layout.partitions {
-            let part_path = partition_path(device, part.number);
-            if part.is_efi {
-                let uuid = get_partition_uuid(&part_path)?;
-                fstab_content.push_str(&format!(
-                    "UUID={}\t/boot/efi\tvfat\tumask=0077,defaults\t0\t0\n",
-                    uuid
-                ));
-            } else if part.is_swap {
-                let uuid = get_partition_uuid(&part_path)?;
-                fstab_content.push_str(&format!("UUID={}\tnone\tswap\tdefaults\t0\t0\n", uuid));
+        if part.is_swap {
+            fstab_content.push_str(&format!("UUID={}\tnone\tswap\tdefaults\t0\t0\n", uuid));
+        } else if let Some(ref mount_point) = part.mount_point {
+            // Determine filesystem type and options based on configuration
+            let (fstype, options, pass) = if part.is_efi {
+                ("vfat".to_string(), "umask=0077,defaults".to_string(), 0)
             } else if part.is_boot_fs {
-                // Boot entry handled separately based on boot_filesystem
-                // (caller must append boot entry if not ZFS boot pool)
-            }
-        }
-    } else {
-        for part in &layout.partitions {
-            let part_path = partition_path(device, part.number);
-            let uuid = get_partition_uuid(&part_path)?;
-
-            if part.is_swap {
-                fstab_content.push_str(&format!("UUID={}\tnone\tswap\tdefaults\t0\t0\n", uuid));
-            } else if let Some(ref mount_point) = part.mount_point {
-                // Determine filesystem type and options based on configuration
-                let (fstype, options, pass) = if part.is_efi {
-                    ("vfat".to_string(), "umask=0077,defaults".to_string(), 0)
-                } else if part.is_boot_fs {
-                    let (bfs, bopts, bpass) = boot_fs_fstab_entry(boot_filesystem);
-                    (bfs.to_string(), bopts.to_string(), bpass)
-                } else {
-                    let options = match filesystem {
-                        Filesystem::Btrfs => "defaults,noatime,compress=zstd".to_string(),
-                        _ => "defaults,noatime".to_string(),
-                    };
-                    (
-                        filesystem.to_string(),
-                        options,
-                        fsck_pass(filesystem, mount_point),
-                    )
+                let (bfs, bopts, bpass) = boot_fs_fstab_entry(boot_filesystem);
+                (bfs.to_string(), bopts.to_string(), bpass)
+            } else {
+                let options = match filesystem {
+                    Filesystem::Btrfs => "noatime,compress=zstd".to_string(),
+                    _ => "defaults,noatime".to_string(),
                 };
+                (
+                    filesystem.to_string(),
+                    options,
+                    fsck_pass(filesystem, mount_point),
+                )
+            };
 
-                fstab_content.push_str(&format!(
-                    "UUID={}\t{}\t{}\t{}\t0\t{}\n",
-                    uuid, mount_point, fstype, options, pass
-                ));
-            }
+            fstab_content.push_str(&format!(
+                "UUID={}\t{}\t{}\t{}\t0\t{}\n",
+                uuid, mount_point, fstype, options, pass
+            ));
         }
     }
 
@@ -190,6 +153,119 @@ pub fn generate_fstab(
     let mut file = fs::File::create(&fstab_path)?;
     file.write_all(fstab_content.as_bytes())?;
 
+    info!("Fstab written to {}", fstab_path);
+    Ok(())
+}
+
+/// The fstab of a ZFS install, from what was resolved about the disk.
+///
+/// Datasets are mounted by name (`mountpoint=legacy`); nothing else on the
+/// data pool gets a UUID line. `/boot` is `bpool/BOOT` when it is ZFS and the
+/// boot partition's UUID otherwise — it used to be left out entirely, so
+/// after the first boot `/boot` was an empty directory on `rpool/ROOT`, the
+/// ESP line had no mount point, and every later kernel and `grub.cfg` was
+/// written where GRUB does not look.
+pub fn zfs_fstab_content(
+    datasets: &[ZfsDataset],
+    boot_filesystem: &Filesystem,
+    boot_uuid: Option<&str>,
+    efi_uuid: Option<&str>,
+    swap_uuids: &[String],
+) -> String {
+    let mut content = String::new();
+    content.push_str("# /etc/fstab: static file system information.\n");
+    content.push_str("# Generated by Deploytix\n");
+    content.push_str("#\n");
+    content.push_str("# <file system> <mount point> <type> <options> <dump> <pass>\n\n");
+
+    // ZFS handles its own consistency; the pass is always 0.
+    for ds in datasets {
+        content.push_str(&format!(
+            "{}  {}  zfs  zfsutil,defaults,noatime  0  0\n",
+            ds.name, ds.mount_point
+        ));
+    }
+
+    if *boot_filesystem == Filesystem::Zfs {
+        append_zfs_boot_entry(&mut content);
+    } else if let Some(uuid) = boot_uuid {
+        let (fstype, options, pass) = boot_fs_fstab_entry(boot_filesystem);
+        content.push_str(&format!(
+            "UUID={}\t/boot\t{}\t{}\t0\t{}\n",
+            uuid, fstype, options, pass
+        ));
+    }
+
+    if let Some(uuid) = efi_uuid {
+        content.push_str(&format!(
+            "UUID={}\t/boot/efi\tvfat\tumask=0077,defaults\t0\t0\n",
+            uuid
+        ));
+    }
+
+    for uuid in swap_uuids {
+        content.push_str(&format!("UUID={}\tnone\tswap\tdefaults\t0\t0\n", uuid));
+    }
+
+    content
+}
+
+/// Generate the fstab of a ZFS install. See [`zfs_fstab_content`].
+pub fn generate_fstab_zfs(
+    cmd: &CommandRunner,
+    device: &str,
+    layout: &ComputedLayout,
+    datasets: &[ZfsDataset],
+    boot_filesystem: &Filesystem,
+    install_root: &str,
+) -> Result<()> {
+    info!("Generating /etc/fstab for a ZFS layout on {}", device);
+
+    let uuid_of =
+        |pred: &dyn Fn(&crate::disk::layouts::PartitionDef) -> bool| -> Result<Option<String>> {
+            match layout.partitions.iter().find(|p| pred(p)) {
+                Some(p) if !cmd.is_dry_run() => {
+                    Ok(Some(get_partition_uuid(&partition_path(device, p.number))?))
+                }
+                Some(_) => Ok(Some("<uuid>".to_string())),
+                None => Ok(None),
+            }
+        };
+
+    let boot_uuid = if *boot_filesystem == Filesystem::Zfs {
+        None
+    } else {
+        uuid_of(&|p| p.is_boot_fs)?
+    };
+    let efi_uuid = uuid_of(&|p| p.is_efi)?;
+    let mut swap_uuids = Vec::new();
+    for p in layout.partitions.iter().filter(|p| p.is_swap) {
+        swap_uuids.push(if cmd.is_dry_run() {
+            "<uuid>".to_string()
+        } else {
+            get_partition_uuid(&partition_path(device, p.number))?
+        });
+    }
+
+    let content = zfs_fstab_content(
+        datasets,
+        boot_filesystem,
+        boot_uuid.as_deref(),
+        efi_uuid.as_deref(),
+        &swap_uuids,
+    );
+
+    if cmd.is_dry_run() {
+        println!("  [dry-run] Would write fstab:");
+        for line in content.lines() {
+            println!("    {}", line);
+        }
+        return Ok(());
+    }
+
+    let fstab_path = format!("{}/etc/fstab", install_root);
+    fs::create_dir_all(format!("{}/etc", install_root))?;
+    fs::write(&fstab_path, content)?;
     info!("Fstab written to {}", fstab_path);
     Ok(())
 }
@@ -270,11 +346,12 @@ fn generate_fstab_with_subvolumes(
         subvolumes.len()
     );
 
-    // Find the root partition (the one with btrfs subvolumes)
+    // Find the root partition (the one with btrfs subvolumes), by what it
+    // mounts rather than its label
     let root_part = layout
         .partitions
         .iter()
-        .find(|p| p.name == "ROOT")
+        .find(|p| crate::disk::layouts::is_root_partition(p))
         .ok_or_else(|| {
             crate::utils::error::DeploytixError::ConfigError(
                 "No ROOT partition found for subvolume layout".to_string(),
@@ -329,7 +406,7 @@ fn generate_fstab_with_subvolumes(
 
     // Add other partitions (BOOT, EFI, swap, and per-partition btrfs subvolumes).
     for part in &layout.partitions {
-        if part.name == "ROOT" {
+        if crate::disk::layouts::is_root_partition(part) {
             continue; // Already handled via subvolumes above
         }
 
@@ -350,7 +427,7 @@ fn generate_fstab_with_subvolumes(
             // BOOT partition: btrfs gets @boot subvolume, others get a plain entry
             if *boot_filesystem == Filesystem::Btrfs {
                 content.push_str(&format!(
-                    "\n# Boot partition (btrfs @boot subvolume)\nUUID={}  /boot  btrfs  subvol=@boot,defaults,noatime,compress=zstd  0  0\n",
+                    "\n# Boot partition (btrfs @boot subvolume)\nUUID={}  /boot  btrfs  subvol=@boot,noatime,compress=zstd  0  0\n",
                     uuid
                 ));
             } else {
@@ -362,17 +439,16 @@ fn generate_fstab_with_subvolumes(
             }
         } else if let Some(ref mount_point) = part.mount_point {
             if let Some(ref subvol_name) = part.subvolume_name {
-                // Btrfs data partition with its own dedicated subvolume.
+                // Btrfs data partition with its own dedicated subvolume (and
+                // @log on /var), exactly as the mounter created them.
                 content.push_str(&format!(
-                    "\n# {} partition (btrfs {} subvolume)\nUUID={}  {}  btrfs  subvol={},defaults,noatime,compress=zstd  0  0\n",
-                    part.name, subvol_name, uuid, mount_point, subvol_name
+                    "\n# {} partition (btrfs {} subvolume)\n",
+                    part.name, subvol_name
                 ));
-                // /var also hosts @log (→ /var/log) on the same btrfs filesystem.
-                if mount_point == "/var" {
-                    let log_subvol = mount_point_to_subvol_name("/var/log");
+                for sv in crate::disk::layouts::volume_subvolumes(layout, mount_point) {
                     content.push_str(&format!(
-                        "UUID={}  /var/log  btrfs  subvol={},defaults,noatime,compress=zstd  0  0\n",
-                        uuid, log_subvol
+                        "UUID={}  {}  btrfs  subvol={},{}  0  0\n",
+                        uuid, sv.mount_point, sv.name, sv.mount_options
                     ));
                 }
             } else {
@@ -412,6 +488,9 @@ fn generate_fstab_with_subvolumes(
 pub struct MultiVolumeFstabParams<'a> {
     pub cmd: &'a CommandRunner,
     pub containers: &'a [LuksContainer],
+    /// The opened `/boot` container's mapped device, when `/boot` is LUKS1.
+    /// Its filesystem UUID is the one fstab must name, not the LUKS header's.
+    pub boot_mapped_device: Option<&'a str>,
     pub device: &'a str,
     pub layout: &'a ComputedLayout,
     pub filesystem: &'a Filesystem,
@@ -424,6 +503,84 @@ pub struct MultiVolumeFstabParams<'a> {
     /// Transactional immutable root: mount `/` and `/usr` read-only and add a
     /// writable `@etc` subvolume mounted at `/etc`.
     pub immutable: bool,
+}
+
+/// The fstab line for `/boot`.
+///
+/// When `/boot` is LUKS1 its filesystem lives on the mapped device, so that
+/// is the UUID to name. `blkid` on the raw partition returns the LUKS
+/// header's UUID, and `mount -a`, fsck or a remount then treated the
+/// container itself as the boot filesystem.
+fn boot_line(
+    boot_filesystem: &Filesystem,
+    boot_mapped_device: Option<&str>,
+    raw_device: &str,
+    uuid_of: &dyn Fn(&str) -> Result<String>,
+) -> Result<String> {
+    let source = boot_mapped_device.unwrap_or(raw_device);
+    let uuid = uuid_of(source)?;
+    let (fstype, opts, pass) = boot_fs_fstab_entry(boot_filesystem);
+    let what = if boot_mapped_device.is_some() {
+        "Boot partition (LUKS1, filesystem on the mapped device)"
+    } else {
+        "Boot partition"
+    };
+    Ok(format!(
+        "# {}\nUUID={}  /boot  {}  {}  0  {}\n\n",
+        what, uuid, fstype, opts, pass
+    ))
+}
+
+/// fstab lines for the data volumes of a multi-volume LUKS install, parents
+/// first, each at its own mount point.
+///
+/// Mirrors the install-time mounter: on btrfs each volume lists the
+/// subvolumes [`volume_subvolumes`](crate::disk::layouts::volume_subvolumes)
+/// gives it, otherwise one plain line. A volume that opted out of encryption
+/// is listed by its own filesystem UUID like any other.
+fn multi_volume_data_lines(
+    set: &crate::disk::volumes::VolumeSet,
+    layout: &ComputedLayout,
+    filesystem: &Filesystem,
+    immutable: bool,
+    uuid_of: &dyn Fn(&str) -> Result<String>,
+) -> Result<String> {
+    let mut content = String::new();
+    for entry in set.entries_mount_order() {
+        let fs_uuid = uuid_of(&entry.device_path)?;
+        let what = if entry.encrypted {
+            "LUKS encrypted"
+        } else {
+            "not encrypted"
+        };
+        if layout.uses_subvolumes() {
+            for sv in crate::disk::layouts::volume_subvolumes(layout, &entry.mount_point) {
+                // Immutable model: `/`, `/usr` and `/etc` belong to the
+                // initramfs, which mounts the booted root's paired trio. An
+                // fstab entry can only name the base subvolume and would be
+                // mounted over a booted snapshot set by `mount -a`.
+                if immutable && crate::immutable::initramfs_owned_mount(&sv.mount_point) {
+                    continue;
+                }
+                content.push_str(&format!(
+                    "# {} ({})\n\
+                     UUID={}  {}  btrfs  subvol={},{}  0  0\n\n",
+                    entry.name, what, fs_uuid, sv.mount_point, sv.name, sv.mount_options,
+                ));
+            }
+        } else {
+            let pass = fsck_pass(filesystem, &entry.mount_point);
+            // ZFS is refused with encryption at validation time, so this is
+            // always a traditional filesystem.
+            let (fstype, options) = fs_fstab_entry(filesystem);
+            content.push_str(&format!(
+                "# {} ({})\n\
+                 UUID={}  {}  {}  {}  0  {}\n\n",
+                entry.name, what, fs_uuid, entry.mount_point, fstype, options, pass
+            ));
+        }
+    }
+    Ok(content)
 }
 
 pub fn generate_fstab_multi_volume(params: &MultiVolumeFstabParams) -> Result<()> {
@@ -441,21 +598,15 @@ pub fn generate_fstab_multi_volume(params: &MultiVolumeFstabParams) -> Result<()
         containers.len()
     );
 
+    let mut set = crate::disk::volumes::VolumeSet::from_layout(layout, device);
+    set.apply_encryption(containers);
+
     if cmd.is_dry_run() {
-        let (fstype, fsopts) = fs_fstab_entry(filesystem);
         println!("  [dry-run] Would generate fstab with encrypted volumes:");
-        for container in containers {
-            let mp = container.volume_name.to_lowercase();
-            let mount_point = if mp == "root" {
-                "/".to_string()
-            } else {
-                format!("/{}", mp)
-            };
-            let pass = fsck_pass(filesystem, &mount_point);
-            println!(
-                "    {} {} {} {} 0 {}",
-                container.mapped_path, mount_point, fstype, fsopts, pass
-            );
+        let fake = |dev: &str| Ok(format!("<uuid of {}>", dev));
+        let lines = multi_volume_data_lines(&set, layout, filesystem, params.immutable, &fake)?;
+        for line in lines.lines().filter(|l| !l.is_empty()) {
+            println!("    {}", line);
         }
         return Ok(());
     }
@@ -470,49 +621,13 @@ pub fn generate_fstab_multi_volume(params: &MultiVolumeFstabParams) -> Result<()
         content.push_str(INITRAMFS_OWNED_NOTE);
     }
 
-    // Add encrypted volume entries
-    if layout.uses_subvolumes() {
-        // With subvolumes: each container has named subvolumes (e.g. @, @usr, @var, @home)
-        for container in containers {
-            let fs_uuid = get_partition_uuid(&container.mapped_path)?;
-            let svols = multi_volume_subvolumes(&container.volume_name);
-            for sv in &svols {
-                // Immutable model: `/`, `/usr` and `/etc` belong to the
-                // initramfs, which mounts the booted root's paired trio. An
-                // fstab entry can only name the base subvolume and would be
-                // mounted over a booted snapshot set by `mount -a`.
-                if params.immutable && crate::immutable::initramfs_owned_mount(&sv.mount_point) {
-                    continue;
-                }
-                content.push_str(&format!(
-                    "# {} (LUKS encrypted)\n\
-                     UUID={}  {}  btrfs  subvol={},{}  0  0\n\n",
-                    container.volume_name, fs_uuid, sv.mount_point, sv.name, sv.mount_options,
-                ));
-            }
-        }
-    } else {
-        for container in containers {
-            let mount_point = match container.volume_name.as_str() {
-                "Root" => "/".to_string(),
-                name => format!("/{}", name.to_lowercase()),
-            };
-
-            let pass = fsck_pass(filesystem, &mount_point);
-
-            // Get UUID of the filesystem on the mapped device
-            let fs_uuid = get_partition_uuid(&container.mapped_path)?;
-
-            // Note: ZFS is blocked with multi-volume encryption at validation
-            // time, so this path always uses a traditional filesystem.
-            let (fstype, options) = fs_fstab_entry(filesystem);
-            content.push_str(&format!(
-                "# {} partition (LUKS encrypted)\n\
-                 UUID={}  {}  {}  {}  0  {}\n\n",
-                container.volume_name, fs_uuid, mount_point, fstype, options, pass
-            ));
-        }
-    }
+    content.push_str(&multi_volume_data_lines(
+        &set,
+        layout,
+        filesystem,
+        params.immutable,
+        &|dev: &str| get_partition_uuid(dev),
+    )?);
 
     // Add swap based on swap_type
     match swap_type {
@@ -544,14 +659,13 @@ pub fn generate_fstab_multi_volume(params: &MultiVolumeFstabParams) -> Result<()
     // Add BOOT partition
     let boot_part = layout.partitions.iter().find(|p| p.is_boot_fs);
     if let Some(boot) = boot_part {
-        let boot_device = partition_path(device, boot.number);
-        let boot_uuid = get_partition_uuid(&boot_device)?;
-        let (boot_fstype, boot_opts, boot_pass) = boot_fs_fstab_entry(boot_filesystem);
-        content.push_str(&format!(
-            "# Boot partition\n\
-             UUID={}  /boot  {}  {}  0  {}\n\n",
-            boot_uuid, boot_fstype, boot_opts, boot_pass
-        ));
+        let raw = partition_path(device, boot.number);
+        content.push_str(&boot_line(
+            boot_filesystem,
+            params.boot_mapped_device,
+            &raw,
+            &|dev: &str| get_partition_uuid(dev),
+        )?);
     }
 
     // Add EFI partition
@@ -931,6 +1045,216 @@ pub fn append_swap_file_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── multi-volume LUKS ────────────────────────────────────────────────────
+
+    fn fake_uuid(dev: &str) -> Result<String> {
+        Ok(format!("uuid-of-{}", dev.rsplit('/').next().unwrap()))
+    }
+
+    fn container(name: &str, device: &str) -> LuksContainer {
+        LuksContainer {
+            device: device.to_string(),
+            mapper_name: format!("Crypt-{}", name),
+            mapped_path: format!("/dev/mapper/Crypt-{}", name),
+            volume_name: name.to_string(),
+        }
+    }
+
+    fn multi_luks_layout(
+        labels: &[(&str, &str)],
+        filesystem: Filesystem,
+        partitions: Vec<crate::config::CustomPartitionEntry>,
+    ) -> (ComputedLayout, Vec<LuksContainer>) {
+        let mut cfg = crate::config::DeploymentConfig::sample();
+        cfg.disk.encryption = true;
+        cfg.disk.use_lvm_thin = false;
+        cfg.disk.filesystem = filesystem;
+        cfg.disk.partitions = partitions;
+        for (mp, label) in labels {
+            cfg.disk
+                .partitions
+                .iter_mut()
+                .find(|p| p.mount_point == *mp)
+                .unwrap()
+                .label = Some(label.to_string());
+        }
+        let layout =
+            crate::disk::layouts::compute_layout_from_config(&cfg.disk, 200 * 1024).unwrap();
+        let containers = layout
+            .partitions
+            .iter()
+            .filter(|p| p.is_luks)
+            .map(|p| {
+                container(
+                    &crate::disk::layouts::luks_volume_name(p),
+                    &partition_path("/dev/sdz", p.number),
+                )
+            })
+            .collect();
+        (layout, containers)
+    }
+
+    fn lines_for(layout: &ComputedLayout, containers: &[LuksContainer], fs: Filesystem) -> String {
+        let mut set = crate::disk::volumes::VolumeSet::from_layout(layout, "/dev/sdz");
+        set.apply_encryption(containers);
+        multi_volume_data_lines(&set, layout, &fs, false, &fake_uuid).unwrap()
+    }
+
+    /// The regression: mount paths came from the label (`/users`), while the
+    /// initramfs mounted the same volume at `/home`.
+    #[test]
+    fn a_home_labelled_users_is_mounted_at_home() {
+        let (layout, containers) = multi_luks_layout(
+            &[("/", "System"), ("/home", "USERS")],
+            Filesystem::Ext4,
+            crate::config::default_partitions(),
+        );
+        let names: Vec<&str> = containers.iter().map(|c| c.volume_name.as_str()).collect();
+        assert!(
+            names.contains(&"Root") && names.contains(&"Home"),
+            "{names:?}"
+        );
+        let fstab = lines_for(&layout, &containers, Filesystem::Ext4);
+        assert!(
+            fstab.contains("UUID=uuid-of-Crypt-Home  /home  ext4"),
+            "{fstab}"
+        );
+        assert!(
+            fstab.contains("UUID=uuid-of-Crypt-Root  /  ext4"),
+            "{fstab}"
+        );
+        assert!(
+            !fstab.contains("/users") && !fstab.contains("/system"),
+            "{fstab}"
+        );
+    }
+
+    #[test]
+    fn a_nested_volume_keeps_its_full_path() {
+        let mut parts = crate::config::default_partitions();
+        parts.push(crate::config::CustomPartitionEntry {
+            mount_point: "/var/lib/machines".into(),
+            label: None,
+            size_mib: 4096,
+            encryption: None,
+        });
+        let (layout, containers) = multi_luks_layout(&[], Filesystem::Ext4, parts);
+        let fstab = lines_for(&layout, &containers, Filesystem::Ext4);
+        assert!(fstab.contains("  /var/lib/machines  ext4"), "{fstab}");
+        assert!(!fstab.contains("  /machines  "), "{fstab}");
+        // Parents first.
+        assert!(fstab.find("  /var  ").unwrap() < fstab.find("  /var/lib/machines  ").unwrap());
+    }
+
+    #[test]
+    fn a_volume_that_opts_out_is_listed_by_its_partition() {
+        let mut parts = crate::config::default_partitions();
+        parts
+            .iter_mut()
+            .find(|p| p.mount_point == "/home")
+            .unwrap()
+            .encryption = Some(false);
+        let (layout, containers) = multi_luks_layout(&[], Filesystem::Ext4, parts);
+        assert!(!containers.iter().any(|c| c.volume_name == "Home"));
+        let fstab = lines_for(&layout, &containers, Filesystem::Ext4);
+        let home = fstab.lines().find(|l| l.contains("  /home  ")).unwrap();
+        assert!(home.starts_with("UUID=uuid-of-sdz"), "{home}");
+    }
+
+    /// Root-only encrypted btrfs: the layout plans the whole standard set on
+    /// the root volume, and fstab used to list only `@`.
+    #[test]
+    fn root_only_encrypted_btrfs_lists_the_standard_subvolumes() {
+        let parts: Vec<_> = crate::config::default_partitions()
+            .into_iter()
+            .filter(|p| p.mount_point == "/")
+            .collect();
+        let (layout, containers) = multi_luks_layout(&[], Filesystem::Btrfs, parts);
+        let fstab = lines_for(&layout, &containers, Filesystem::Btrfs);
+        for (sv, mp) in [
+            ("@", "/"),
+            ("@usr", "/usr"),
+            ("@var", "/var"),
+            ("@log", "/var/log"),
+            ("@home", "/home"),
+        ] {
+            assert!(
+                fstab.contains(&format!(
+                    "UUID=uuid-of-Crypt-Root  {mp}  btrfs  subvol={sv},"
+                )),
+                "{sv} on {mp} missing:\n{fstab}"
+            );
+        }
+    }
+
+    /// The regression: the boot line named the raw partition's UUID, which
+    /// for LUKS1 `/boot` is the LUKS header's.
+    #[test]
+    fn an_encrypted_boot_is_named_by_its_mapped_filesystem() {
+        let line = boot_line(
+            &Filesystem::Ext4,
+            Some("/dev/mapper/Crypt-Boot"),
+            "/dev/sdz2",
+            &fake_uuid,
+        )
+        .unwrap();
+        assert!(line.contains("UUID=uuid-of-Crypt-Boot  /boot"), "{line}");
+        assert!(!line.contains("uuid-of-sdz2"), "{line}");
+        let plain = boot_line(&Filesystem::Ext4, None, "/dev/sdz2", &fake_uuid).unwrap();
+        assert!(plain.contains("UUID=uuid-of-sdz2  /boot"), "{plain}");
+    }
+
+    // ── ZFS ──────────────────────────────────────────────────────────────────
+
+    fn datasets() -> Vec<ZfsDataset> {
+        crate::disk::formatting::zfs_datasets(["/", "/usr", "/var", "/home"])
+    }
+
+    /// The regression: the ZFS branch skipped `/boot`, expecting the caller
+    /// to add it, and no caller did.
+    #[test]
+    fn zfs_fstab_mounts_a_partition_boot_by_uuid() {
+        let fstab = zfs_fstab_content(
+            &datasets(),
+            &Filesystem::Ext4,
+            Some("BOOT-UUID"),
+            Some("EFI-UUID"),
+            &[],
+        );
+        assert!(fstab.contains("UUID=BOOT-UUID\t/boot\text4"), "{fstab}");
+        assert!(fstab.contains("UUID=EFI-UUID\t/boot/efi\tvfat"), "{fstab}");
+        let boot = fstab.find("\t/boot\t").unwrap();
+        let efi = fstab.find("\t/boot/efi\t").unwrap();
+        assert!(boot < efi, "/boot must be listed before the ESP inside it");
+    }
+
+    #[test]
+    fn zfs_fstab_mounts_a_zfs_boot_from_the_boot_pool() {
+        let fstab = zfs_fstab_content(&datasets(), &Filesystem::Zfs, None, Some("E"), &[]);
+        assert!(fstab.contains("bpool/BOOT  /boot  zfs  zfsutil"), "{fstab}");
+    }
+
+    #[test]
+    fn zfs_fstab_names_datasets_and_gives_them_no_uuid_lines() {
+        let fstab = zfs_fstab_content(&datasets(), &Filesystem::Ext4, Some("B"), Some("E"), &[]);
+        for (ds, mp) in [
+            ("rpool/ROOT", "/"),
+            ("rpool/usr", "/usr"),
+            ("rpool/var", "/var"),
+            ("rpool/home", "/home"),
+        ] {
+            assert!(
+                fstab.contains(&format!("{ds}  {mp}  zfs  zfsutil")),
+                "{fstab}"
+            );
+        }
+        assert_eq!(
+            fstab.matches("UUID=").count(),
+            2,
+            "boot and ESP only: {fstab}"
+        );
+    }
 
     // ── immutable: initramfs-owned mount points ──────────────────────────────
 

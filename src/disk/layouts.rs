@@ -20,7 +20,12 @@ pub mod partition_types {
     pub const LINUX_VAR: &str = "4D21B016-B534-45C2-A9FB-5C16E091FD2D";
     pub const LINUX_HOME: &str = "933AC7E1-2EB4-4F13-B844-0E14E2AEF915";
     pub const LINUX_FILESYSTEM: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+    /// "Solaris /usr & Apple ZFS" (`BF01`), the type OpenZFS gives a vdev.
+    pub const ZFS: &str = "6A898CC3-1DD2-11B2-99A6-080020736631";
 }
+
+/// GPT label of the single partition a ZFS layout's data area collapses into.
+pub const ZFS_DATA_LABEL: &str = "ZFS";
 
 /// Btrfs subvolume definition
 #[derive(Debug, Clone)]
@@ -33,10 +38,19 @@ pub struct SubvolumeDef {
     pub mount_options: String,
 }
 
+/// Mount options for btrfs data subvolumes.
+///
+/// No `defaults`: it is an fstab placeholder, not a mount option. These
+/// strings end up on the kernel command line too — grub-btrfs copies a
+/// snapshot's fstab options into `rootflags=` — and the kernel refuses a
+/// `rootflags=defaults,...` it does not understand (grub-btrfs issue 405),
+/// so snapshot menu entries could not boot.
+pub const BTRFS_MOUNT_OPTIONS: &str = "noatime,compress=zstd";
+
 /// Create standard btrfs subvolume definitions
 /// Following the common convention: @=root, @home, @usr, @var, @log
 pub fn standard_subvolumes() -> Vec<SubvolumeDef> {
-    let default_opts = "defaults,noatime,compress=zstd".to_string();
+    let default_opts = BTRFS_MOUNT_OPTIONS.to_string();
     vec![
         SubvolumeDef {
             name: "@".to_string(),
@@ -76,7 +90,7 @@ pub fn standard_subvolumes() -> Vec<SubvolumeDef> {
 /// - Var:  @var (→ /var), @log (→ /var/log)
 /// - Home: @home (→ /home)
 pub fn multi_volume_subvolumes(volume_name: &str) -> Vec<SubvolumeDef> {
-    let default_opts = "defaults,noatime,compress=zstd".to_string();
+    let default_opts = BTRFS_MOUNT_OPTIONS.to_string();
     match volume_name {
         "Root" => vec![SubvolumeDef {
             name: "@".to_string(),
@@ -244,6 +258,23 @@ fn calculate_swap_mib(ram_mib: u64) -> u64 {
     floor_align(clamp(swap, SWAP_MIN_MIB, SWAP_MAX_MIB), ALIGN_MIB)
 }
 
+/// Nesting depth of a mount point: `/` is 0, `/boot` and `/usr` are 1,
+/// `/boot/efi` and `/var/log` are 2.
+///
+/// Every mount sort keys on this. Counting slashes instead puts `/` and
+/// `/boot` at the same depth (both contain one), and a stable sort then mounts
+/// them in layout order — EFI, BOOT, then the data partitions — so `/boot` was
+/// mounted before `/` covered it, and the kernel, initramfs and `grub.cfg`
+/// landed on the root filesystem instead of the boot partition fstab mounts.
+pub fn mount_depth(mount_point: &str) -> usize {
+    let trimmed = mount_point.trim_matches('/');
+    if trimmed.is_empty() {
+        0
+    } else {
+        trimmed.split('/').filter(|c| !c.is_empty()).count()
+    }
+}
+
 /// Get all LUKS partition definitions from layout
 pub fn get_luks_partitions(layout: &ComputedLayout) -> Vec<&PartitionDef> {
     layout.partitions.iter().filter(|p| p.is_luks).collect()
@@ -251,13 +282,102 @@ pub fn get_luks_partitions(layout: &ComputedLayout) -> Vec<&PartitionDef> {
 
 /// True for the partition carrying `/`.
 ///
-/// Two identifiers are needed because neither alone is sufficient: subvolume
-/// layouts clear the root partition's `mount_point` (it mounts via `subvol=@`,
-/// see `apply_subvolumes_to_layout`), so the label is the only handle there;
-/// and custom layouts may label the root partition something other than
-/// `ROOT`, so the mount point is the only handle in that case.
+/// Keyed by mount point, never by label alone: a custom layout may call its
+/// root partition anything. Subvolume layouts clear the root partition's
+/// `mount_point` (it mounts via `subvol=@`), and mark it with
+/// `subvolume_name = "@"` instead, so it stays identifiable. The `ROOT`
+/// label is only a fallback for a partition whose mount point was cleared by
+/// something that did not leave that mark.
 pub fn is_root_partition(part: &PartitionDef) -> bool {
-    part.mount_point.as_deref() == Some("/") || part.name.eq_ignore_ascii_case("ROOT")
+    match part.mount_point.as_deref() {
+        Some(mp) => mp == "/",
+        None => {
+            part.subvolume_name.as_deref() == Some("@")
+                || (part.name.eq_ignore_ascii_case("ROOT")
+                    && !part.is_efi
+                    && !part.is_boot_fs
+                    && !part.is_swap)
+        }
+    }
+}
+
+/// Where a data partition is mounted in the installed system: `/` for the
+/// root partition (whose `mount_point` a subvolume layout clears), its own
+/// `mount_point` otherwise.
+pub fn data_mount_point(part: &PartitionDef) -> Option<String> {
+    if is_root_partition(part) {
+        Some("/".to_string())
+    } else {
+        part.mount_point.clone()
+    }
+}
+
+/// Name of the LUKS volume for a data volume at `mount_point` labelled
+/// `label`: its `Crypt-<name>` mapper, crypttab entry and keyfile
+/// (`crypt<name>.key`) all derive from it.
+///
+/// Keyed by mount point for the volumes the boot path knows by name — `/` is
+/// always `Root`, `/home` always `Home` — so a root labelled `System` still
+/// opens as `Crypt-Root`, and a `/home` labelled `USERS` is still mounted at
+/// `/home`. Other volumes take the title-cased label.
+pub fn luks_volume_name_for(mount_point: Option<&str>, label: &str) -> String {
+    match mount_point {
+        Some("/") => "Root".to_string(),
+        Some("/usr") => "Usr".to_string(),
+        Some("/var") => "Var".to_string(),
+        Some("/home") => "Home".to_string(),
+        _ => {
+            let lower = label.to_lowercase();
+            let mut chars = lower.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            }
+        }
+    }
+}
+
+/// [`luks_volume_name_for`] for a partition of a computed layout.
+pub fn luks_volume_name(part: &PartitionDef) -> String {
+    luks_volume_name_for(data_mount_point(part).as_deref(), &part.name)
+}
+
+/// The btrfs subvolumes a data volume carries, and where each is mounted.
+///
+/// The root volume carries whatever the layout planned for it: just `@` when
+/// the other mount points have volumes of their own, the full standard set
+/// (`@`, `@home`, `@usr`, `@var`, `@log`) when `/` is the only one. Any other
+/// volume carries one subvolume for its own mount point, keeping the full
+/// path (`/var/lib/machines` stays `/var/lib/machines`), plus `@log` on
+/// `/var`.
+pub fn volume_subvolumes(layout: &ComputedLayout, mount_point: &str) -> Vec<SubvolumeDef> {
+    let opts = BTRFS_MOUNT_OPTIONS.to_string();
+    if mount_point == "/" {
+        return layout
+            .subvolumes
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                vec![SubvolumeDef {
+                    name: "@".to_string(),
+                    mount_point: "/".to_string(),
+                    mount_options: opts.clone(),
+                }]
+            });
+    }
+    let mut svols = vec![SubvolumeDef {
+        name: mount_point_to_subvol_name(mount_point),
+        mount_point: mount_point.to_string(),
+        mount_options: opts.clone(),
+    }];
+    if mount_point == "/var" {
+        svols.push(SubvolumeDef {
+            name: "@log".to_string(),
+            mount_point: "/var/log".to_string(),
+            mount_options: opts,
+        });
+    }
+    svols
 }
 
 /// Derive the btrfs subvolume name for a given mount point.
@@ -421,6 +541,27 @@ pub fn compute_layout_from_entries(
     })
 }
 
+/// Whether a btrfs layout puts every subvolume on the root partition: true
+/// when `/` is the only data partition, which is what makes
+/// `compute_layout_from_config` plan the full standard set (`@usr` included)
+/// on it. Read by the initramfs builder too, so the `usr` hook follows the
+/// layout actually computed rather than the `use_subvolumes` flag.
+pub fn btrfs_root_only(disk_config: &DiskConfig) -> bool {
+    disk_config.filesystem == Filesystem::Btrfs
+        && disk_config.partitions.iter().all(|p| p.mount_point == "/")
+}
+
+/// Whether the layout for `disk_config` mounts a separate `/usr` — its own
+/// partition, or `@usr` on a root-only btrfs layout — which the initramfs
+/// must mount before it hands over to `/sbin/init` (Artix is usr-merged).
+pub fn separate_usr(disk_config: &DiskConfig) -> bool {
+    disk_config
+        .partitions
+        .iter()
+        .any(|p| p.mount_point == "/usr")
+        || btrfs_root_only(disk_config)
+}
+
 /// Compute partition layout for a disk from a `DiskConfig`.
 ///
 /// The layout defines the partition table only. Encryption flags (`is_luks`)
@@ -442,12 +583,12 @@ pub fn compute_layout_from_config(
         &disk_config.partitions,
     )?;
 
-    // Apply encryption flags to data partitions.
-    // When LVM thin is active, encryption is applied to the single LVM PV
-    // partition by apply_lvm_thin_to_layout, not to individual data partitions.
-    if disk_config.encryption && !disk_config.use_lvm_thin {
-        apply_encryption_flags(&mut layout);
-    }
+    // Encryption flags on data partitions are already set, per entry, by
+    // compute_layout_from_entries (`CustomPartitionEntry::is_encrypted`): on
+    // by default under global encryption, off for an entry that says
+    // `encryption = false`. Nothing here may force them back on. When LVM
+    // thin is active, encryption is applied to the single LVM PV partition
+    // by apply_lvm_thin_to_layout instead.
 
     // Apply btrfs subvolumes unconditionally when the filesystem is btrfs.
     //
@@ -463,15 +604,7 @@ pub fn compute_layout_from_config(
     // each partition receives exactly one subvolume so that snapshots and
     // rollbacks can be applied per-partition without interference.
     if disk_config.filesystem == Filesystem::Btrfs {
-        // Collect mount points of *non-root* data partitions
-        let non_root_data_mounts: std::collections::HashSet<String> = disk_config
-            .partitions
-            .iter()
-            .filter(|p| p.mount_point != "/")
-            .map(|p| p.mount_point.clone())
-            .collect();
-
-        if non_root_data_mounts.is_empty() {
+        if btrfs_root_only(disk_config) {
             // Single-partition layout: all subvolumes live on ROOT.
             layout.subvolumes = Some(standard_subvolumes());
         } else {
@@ -480,9 +613,9 @@ pub fn compute_layout_from_config(
             layout.subvolumes = Some(vec![SubvolumeDef {
                 name: "@".to_string(),
                 mount_point: "/".to_string(),
-                mount_options: "defaults,noatime,compress=zstd".to_string(),
+                mount_options: BTRFS_MOUNT_OPTIONS.to_string(),
             }]);
-            let default_opts = "defaults,noatime,compress=zstd".to_string();
+            let default_opts = BTRFS_MOUNT_OPTIONS.to_string();
             for part in &mut layout.partitions {
                 if part.is_efi || part.is_boot_fs || part.is_swap || part.is_bios_boot {
                     continue;
@@ -499,10 +632,12 @@ pub fn compute_layout_from_config(
         }
 
         // Clear the ROOT partition's mount_point so it is mounted via its
-        // subvolume rather than as a raw filesystem.
+        // subvolume rather than as a raw filesystem, and mark it with `@` so
+        // it stays identifiable whatever it is labelled.
         for part in &mut layout.partitions {
             if part.mount_point.as_deref() == Some("/") && !part.is_efi && !part.is_boot_fs {
                 part.mount_point = None;
+                part.subvolume_name = Some("@".to_string());
             }
         }
     }
@@ -512,15 +647,64 @@ pub fn compute_layout_from_config(
         layout = apply_lvm_thin_to_layout(layout, disk_config.encryption)?;
     }
 
+    // ZFS: collapse data partitions into the single vdev of `rpool`. The
+    // configured mount points become datasets of that pool (see
+    // `formatting::zfs_datasets`), so the pool spans the whole data area
+    // instead of the 20 GiB the ROOT entry asked for.
+    if disk_config.filesystem == Filesystem::Zfs && !disk_config.use_lvm_thin {
+        layout = apply_zfs_to_layout(layout);
+    }
+
     Ok(layout)
 }
 
-/// Mark data partitions (non-EFI, non-boot, non-swap) as LUKS containers.
-fn apply_encryption_flags(layout: &mut ComputedLayout) {
-    for part in &mut layout.partitions {
-        if !part.is_efi && !part.is_boot_fs && !part.is_swap && !part.is_bios_boot {
-            part.is_luks = true;
-        }
+/// Name of the thin LV mounted at `/`.
+///
+/// LVs are named after their partition's label (`os` for a `/` labelled
+/// `OS`), so the root LV is found by mount point. `root` when the layout
+/// has no thin volumes planned.
+pub fn root_thin_volume_name(layout: &ComputedLayout) -> String {
+    layout
+        .planned_thin_volumes
+        .as_ref()
+        .and_then(|vols| vols.iter().find(|v| v.mount_point == "/"))
+        .map(|v| v.name.clone())
+        .unwrap_or_else(|| "root".to_string())
+}
+
+/// Replace a layout's data partitions with one ZFS partition that takes the
+/// rest of the disk.
+///
+/// System partitions (EFI, boot, swap) are kept as they are.
+pub fn apply_zfs_to_layout(layout: ComputedLayout) -> ComputedLayout {
+    let mut partitions: Vec<PartitionDef> = layout
+        .partitions
+        .into_iter()
+        .filter(|p| p.is_efi || p.is_boot_fs || p.is_swap || p.is_bios_boot)
+        .collect();
+
+    let number = partitions.iter().map(|p| p.number).max().unwrap_or(0) + 1;
+    partitions.push(PartitionDef {
+        number,
+        name: ZFS_DATA_LABEL.to_string(),
+        size_mib: 0,
+        type_guid: partition_types::ZFS.to_string(),
+        mount_point: None,
+        is_swap: false,
+        is_efi: false,
+        is_luks: false,
+        is_bios_boot: false,
+        is_boot_fs: false,
+        attributes: None,
+        subvolume_name: None,
+        pinned: None,
+    });
+
+    ComputedLayout {
+        partitions,
+        total_mib: layout.total_mib,
+        subvolumes: None,
+        planned_thin_volumes: None,
     }
 }
 
@@ -545,13 +729,8 @@ pub fn apply_lvm_thin_to_layout(
             // mount_point may be Some("/home") or None (cleared by subvolumes
             // for the ROOT partition).  Derive the mount point from the name
             // when it has been cleared.
-            let mount_point = part.mount_point.clone().unwrap_or_else(|| {
-                if part.name.eq_ignore_ascii_case("ROOT") {
-                    "/".to_string()
-                } else {
-                    format!("/{}", part.name.to_lowercase())
-                }
-            });
+            let mount_point =
+                data_mount_point(&part).unwrap_or_else(|| format!("/{}", part.name.to_lowercase()));
 
             // Convert data partition sizes to virtual thin volume sizes
             let virtual_size = if part.size_mib == 0 {
@@ -594,7 +773,11 @@ pub fn apply_lvm_thin_to_layout(
     Ok(ComputedLayout {
         partitions: system_parts,
         total_mib: layout.total_mib,
-        subvolumes: layout.subvolumes,
+        // Each thin LV is its own filesystem, formatted and mounted whole: no
+        // `@` is ever created on them. Carrying the btrfs subvolume plan over
+        // kept `uses_subvolumes()` true, and the unencrypted GRUB path then
+        // booted with `rootflags=subvol=@` — a subvolume that does not exist.
+        subvolumes: None,
         planned_thin_volumes: Some(planned_volumes),
     })
 }
@@ -623,6 +806,85 @@ mod tests {
         }
     }
 
+    fn lvm_btrfs_disk(encryption: bool) -> crate::config::DiskConfig {
+        let mut c = crate::config::DeploymentConfig::sample();
+        c.disk.filesystem = Filesystem::Btrfs;
+        c.disk.use_lvm_thin = true;
+        c.disk.encryption = encryption;
+        c.disk.partitions = crate::config::default_partitions();
+        c.disk
+    }
+
+    /// LVs are whole filesystems; nothing creates `@` on them.
+    #[test]
+    fn lvm_thin_on_btrfs_has_no_subvolume_plan() {
+        for encryption in [false, true] {
+            let layout =
+                compute_layout_from_config(&lvm_btrfs_disk(encryption), 100 * 1024).unwrap();
+            assert!(!layout.uses_subvolumes(), "encryption = {encryption}");
+            assert!(layout.partitions.iter().all(|p| p.subvolume_name.is_none()));
+            assert!(layout.uses_lvm_thin());
+        }
+    }
+
+    /// The regression: `apply_encryption_flags` set `is_luks` on every data
+    /// partition after the entries had already decided, so an entry's
+    /// `encryption = false` was silently overwritten.
+    #[test]
+    fn a_partition_that_opts_out_of_encryption_stays_plain() {
+        let mut c = crate::config::DeploymentConfig::sample();
+        c.disk.encryption = true;
+        c.disk.use_lvm_thin = false;
+        c.disk.partitions = crate::config::default_partitions();
+        c.disk.partitions.push(crate::config::CustomPartitionEntry {
+            mount_point: "/srv".into(),
+            label: None,
+            size_mib: 4096,
+            encryption: Some(false),
+        });
+        let layout = compute_layout_from_config(&c.disk, 200 * 1024).unwrap();
+        let srv = layout
+            .partitions
+            .iter()
+            .find(|p| p.mount_point.as_deref() == Some("/srv"))
+            .unwrap();
+        assert!(!srv.is_luks);
+        for mp in ["/usr", "/var", "/home"] {
+            let p = layout
+                .partitions
+                .iter()
+                .find(|p| p.mount_point.as_deref() == Some(mp))
+                .unwrap();
+            assert!(p.is_luks, "{mp} keeps the global default");
+        }
+    }
+
+    #[test]
+    fn the_root_lv_is_found_by_mount_point_not_label() {
+        let mut c = crate::config::DeploymentConfig::sample();
+        c.disk.use_lvm_thin = true;
+        c.disk.encryption = false;
+        c.disk.partitions = crate::config::default_partitions();
+        c.disk.partitions[0].label = Some("OS".into());
+        let layout = compute_layout_from_config(&c.disk, 100 * 1024).unwrap();
+        assert_eq!(root_thin_volume_name(&layout), "os");
+        let planned = layout.planned_thin_volumes.as_ref().unwrap();
+        assert!(planned
+            .iter()
+            .any(|v| v.name == "os" && v.mount_point == "/"));
+    }
+
+    #[test]
+    fn mount_depth_treats_root_as_zero() {
+        assert_eq!(mount_depth("/"), 0);
+        assert_eq!(mount_depth("/boot"), 1);
+        assert_eq!(mount_depth("/usr"), 1);
+        assert_eq!(mount_depth("/boot/efi"), 2);
+        assert_eq!(mount_depth("/var/log"), 2);
+        assert_eq!(mount_depth("/var/lib/machines/"), 3);
+        assert_eq!(mount_depth(""), 0);
+    }
+
     #[test]
     fn is_root_partition_matches_mount_point_or_label() {
         // Raw (non-subvolume) layout: mount_point identifies root.
@@ -637,15 +899,94 @@ mod tests {
         assert!(!is_root_partition(&part("USR", None)));
     }
 
+    /// A subvolume layout clears root's mount point and marks it with `@`;
+    /// that mark is the handle, whatever the label.
     #[test]
-    fn is_root_partition_cannot_identify_custom_labelled_subvolume_root() {
-        // Documents a known gap rather than asserting desired behaviour: on a
-        // subvolume layout the root mount_point is cleared, so a root labelled
-        // something other than ROOT has no handle left. Such a config already
-        // fails earlier, in install_grub().
+    fn is_root_partition_identifies_a_custom_labelled_subvolume_root() {
         let mut p = part("SYSTEM", None);
         p.subvolume_name = Some("@".to_string());
-        assert!(!is_root_partition(&p));
+        assert!(is_root_partition(&p));
+        // A /home labelled ROOT is not root: the mount point decides.
+        assert!(!is_root_partition(&part("ROOT", Some("/home"))));
+    }
+
+    fn btrfs_disk(labels: &[(&str, &str)]) -> crate::config::DiskConfig {
+        let mut c = crate::config::DeploymentConfig::sample();
+        c.disk.filesystem = Filesystem::Btrfs;
+        c.disk.use_lvm_thin = false;
+        c.disk.encryption = false;
+        for (mp, label) in labels {
+            if let Some(e) = c.disk.partitions.iter_mut().find(|e| e.mount_point == *mp) {
+                e.label = Some(label.to_string());
+            }
+        }
+        c.disk
+    }
+
+    #[test]
+    fn a_btrfs_root_labelled_system_is_still_the_root() {
+        let disk = btrfs_disk(&[("/", "System")]);
+        let layout = compute_layout_from_config(&disk, 100 * 1024).unwrap();
+        let roots: Vec<_> = layout
+            .partitions
+            .iter()
+            .filter(|p| is_root_partition(p))
+            .collect();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].name, "System");
+        assert_eq!(data_mount_point(roots[0]).as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn luks_volume_names_follow_the_mount_point() {
+        assert_eq!(luks_volume_name_for(Some("/"), "System"), "Root");
+        assert_eq!(luks_volume_name_for(Some("/home"), "USERS"), "Home");
+        assert_eq!(luks_volume_name_for(Some("/opt"), "OPT"), "Opt");
+        assert_eq!(
+            luks_volume_name_for(Some("/var/lib/machines"), "MACHINES"),
+            "Machines"
+        );
+    }
+
+    #[test]
+    fn volume_subvolumes_keep_the_full_mount_path() {
+        let layout = make_layout(vec![]);
+        let sv = volume_subvolumes(&layout, "/var/lib/machines");
+        assert_eq!(sv.len(), 1);
+        assert_eq!(sv[0].mount_point, "/var/lib/machines");
+        assert_eq!(sv[0].name, "@machines");
+        let var: Vec<_> = volume_subvolumes(&layout, "/var")
+            .into_iter()
+            .map(|s| s.mount_point)
+            .collect();
+        assert_eq!(var, vec!["/var", "/var/log"]);
+    }
+
+    /// Root-only layouts plan the whole standard set on the root volume.
+    #[test]
+    fn the_root_volume_carries_the_layouts_subvolume_plan() {
+        let mut layout = make_layout(vec![]);
+        layout.subvolumes = Some(standard_subvolumes());
+        let mps: Vec<String> = volume_subvolumes(&layout, "/")
+            .into_iter()
+            .map(|s| s.mount_point)
+            .collect();
+        assert!(mps.contains(&"/usr".to_string()) && mps.contains(&"/home".to_string()));
+    }
+
+    #[test]
+    fn btrfs_mount_options_do_not_contain_defaults() {
+        for sv in standard_subvolumes() {
+            assert!(
+                !sv.mount_options.split(',').any(|o| o == "defaults"),
+                "{}",
+                sv.mount_options
+            );
+        }
+        let layout = make_layout(vec![]);
+        for sv in volume_subvolumes(&layout, "/var") {
+            assert!(!sv.mount_options.split(',').any(|o| o == "defaults"));
+        }
     }
 
     #[test]

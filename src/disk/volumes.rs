@@ -87,10 +87,12 @@ impl VolumeSet {
                 });
             } else if part.is_swap {
                 swap = Some(dev);
-            } else if let Some(ref mp) = part.mount_point {
+            } else if let Some(mp) = crate::disk::layouts::data_mount_point(part) {
+                // data_mount_point, not part.mount_point: a subvolume layout
+                // clears the root partition's mount point.
                 entries.push(VolumeEntry {
                     name: part.name.clone(),
-                    mount_point: mp.clone(),
+                    mount_point: mp,
                     device_path: dev,
                     encrypted: part.is_luks,
                     luks_container: None,
@@ -128,16 +130,15 @@ impl VolumeSet {
 
     /// Update data volume device paths after LUKS containers have been opened.
     ///
-    /// Each container is matched to a volume entry by its `volume_name`
-    /// (title-cased, e.g. "Root" matches entry with name "ROOT" or "Root").
+    /// Each container is matched to the entry whose LUKS volume name it
+    /// carries ([`luks_volume_name_for`](crate::disk::layouts::luks_volume_name_for)
+    /// — keyed by mount point, so `Root` is the `/` entry whatever its label).
     pub fn apply_encryption(&mut self, containers: &[LuksContainer]) {
         for container in containers {
-            let canon = container.volume_name.to_lowercase();
-            if let Some(entry) = self
-                .entries
-                .iter_mut()
-                .find(|e| e.name.to_lowercase() == canon)
-            {
+            if let Some(entry) = self.entries.iter_mut().find(|e| {
+                crate::disk::layouts::luks_volume_name_for(Some(&e.mount_point), &e.name)
+                    .eq_ignore_ascii_case(&container.volume_name)
+            }) {
                 entry.device_path = container.mapped_path.clone();
                 entry.encrypted = true;
                 entry.luks_container = Some(container.clone());
@@ -184,7 +185,7 @@ impl VolumeSet {
             .iter()
             .filter(|e| !e.mount_point.is_empty())
             .collect();
-        sorted.sort_by_key(|e| e.mount_point.matches('/').count());
+        sorted.sort_by_key(|e| crate::disk::layouts::mount_depth(&e.mount_point));
         sorted
     }
 
@@ -197,12 +198,8 @@ impl VolumeSet {
             .iter()
             .filter(|e| !e.mount_point.is_empty())
             .collect();
-        sorted.sort_by(|a, b| {
-            b.mount_point
-                .matches('/')
-                .count()
-                .cmp(&a.mount_point.matches('/').count())
-        });
+        sorted
+            .sort_by_key(|e| std::cmp::Reverse(crate::disk::layouts::mount_depth(&e.mount_point)));
         sorted
     }
 

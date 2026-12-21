@@ -267,7 +267,7 @@ fn configure_snapper_root(
             fstab.push('\n');
         }
         fstab.push_str(&format!(
-            "UUID={}  /.snapshots  btrfs  subvol=@snapshots,defaults,noatime,compress=zstd  0  0\n",
+            "UUID={}  /.snapshots  btrfs  subvol=@snapshots,noatime,compress=zstd  0  0\n",
             root_uuid
         ));
         fs::write(&fstab_path, fstab)?;

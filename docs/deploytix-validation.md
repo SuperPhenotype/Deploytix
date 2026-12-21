@@ -208,7 +208,7 @@ Run with the baseline config and `device` pointing at the test disk.
 |----|-----------|-----------|---------------|-------------|
 | **T10a** | HOOKS construction (no encryption, btrfs) | `grep ^HOOKS= /install/etc/mkinitcpio.conf` | Contains `keyboard keymap consolefont … btrfs filesystems` (no `lvm2`, no `encrypt`, no custom hooks) | Inspect `construct_hooks` in `src/configure/system/mkinitcpio.rs:72-170` |
 | **T10b** | HOOKS for multi-LUKS | encryption + non-LVM-thin; observe HOOKS | Contains `lvm2 crypttab-unlock mountcrypt` and **does NOT** contain `filesystems` | Inspect lines `:97-101` of `src/configure/system/mkinitcpio.rs` |
-| **T10c** | HOOKS for LVM-thin + LUKS | both flags true; observe HOOKS | Contains `lvm2 encrypt … filesystems usr`; with `boot_encryption` also `crypttab-unlock` | Inspect `:103-135` of `src/configure/system/mkinitcpio.rs` |
+| **T10c** | HOOKS for LVM-thin + LUKS | both flags true; observe HOOKS | Contains `encrypt … lvm2 … filesystems usr` (`encrypt` before `lvm2`); with `boot_encryption` also `crypttab-unlock`, before `lvm2` | Inspect `:103-135` of `src/configure/system/mkinitcpio.rs` |
 | **T10d** | Custom hook installation | encryption true; check `ls /install/usr/lib/initcpio/{hooks,install}/{crypttab-unlock,mountcrypt}` | All four files present, mode 755 | Inspect `install_custom_hooks` in `src/configure/system/hooks.rs:19-64` |
 | **T10e** | FILES array includes keyfiles | encryption true; `grep ^FILES= /install/etc/mkinitcpio.conf` | Contains `/etc/crypttab`, `/etc/cryptsetup-keys.d/cryptroot.key`, …`cryptusr.key`, …`cryptvar.key`, …`crypthome.key` (and `cryptboot.key` if `boot_encryption`) | Inspect `construct_files` in `src/configure/system/mkinitcpio.rs:181-200` |
 

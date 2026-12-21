@@ -28,8 +28,17 @@ pub const SWAP_FILE_PATH: &str = "/swap/swapfile";
 pub const IMMUTABLE_SWAP_FILE_PATH: &str = "/var/swap/swapfile";
 
 /// Where the swap file lives for this config.
+///
+/// Off `@` whenever `@` is snapshotted, not only on an immutable root: with
+/// grub-btrfs, snapper takes timeline snapshots of `/`, and btrfs refuses to
+/// snapshot a subvolume holding an active swap file — so the snapshot menu
+/// never gained an entry — while any snapshot of it would also invalidate
+/// the extents `resume_offset=` names. `/var` is its own subvolume (or
+/// partition) that snapper leaves alone.
 pub fn swap_file_path(config: &DeploymentConfig) -> &'static str {
-    if config.packages.immutable_root {
+    let snapshotted_root = config.packages.install_grub_btrfs
+        && config.disk.filesystem == crate::config::Filesystem::Btrfs;
+    if config.packages.immutable_root || snapshotted_root {
         IMMUTABLE_SWAP_FILE_PATH
     } else {
         SWAP_FILE_PATH
@@ -749,6 +758,22 @@ pub fn swap_file_fstab_entry(config: &DeploymentConfig) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_snapshotted_btrfs_root_keeps_the_swap_file_off_it() {
+        let mut c = DeploymentConfig::sample();
+        c.disk.filesystem = crate::config::Filesystem::Btrfs;
+        c.packages.immutable_root = false;
+        c.packages.install_grub_btrfs = true;
+        assert_eq!(swap_file_path(&c), IMMUTABLE_SWAP_FILE_PATH);
+
+        c.packages.install_grub_btrfs = false;
+        assert_eq!(swap_file_path(&c), SWAP_FILE_PATH);
+
+        c.disk.filesystem = crate::config::Filesystem::Ext4;
+        c.packages.install_grub_btrfs = true;
+        assert_eq!(swap_file_path(&c), SWAP_FILE_PATH, "no snapper on ext4");
+    }
+
     // ── filefrag parse (N-4) ─────────────────────────────────────────────────
 
     const FILEFRAG_EXT4: &str = "Filesystem type is: ef53
@@ -762,6 +787,12 @@ File size of /mnt/swap/swapfile is 268435456 (65536 blocks of 4096 bytes)
     #[test]
     fn filefrag_first_extent_physical_start() {
         assert_eq!(parse_filefrag_first_physical(FILEFRAG_EXT4), Some(34816));
+        // The shape from the fix plan: the physical start is the integer
+        // before `..` in the third field, not the token after it.
+        assert_eq!(
+            parse_filefrag_first_physical("   0:        0..    8191:     123456..    131647:\n"),
+            Some(123456)
+        );
     }
 
     #[test]

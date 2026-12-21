@@ -9,3 +9,4 @@ pub mod network;
 pub mod services;
 pub mod swap;
 pub mod users;
+pub mod zfs;

@@ -828,6 +828,10 @@ fn default_hostname() -> String {
     "artix".to_string()
 }
 
+/// Largest accepted `lvm_thin_pool_percent`; see
+/// `DeploymentConfig::validate_thin_pool_percent`.
+pub const MAX_THIN_POOL_PERCENT: u8 = 99;
+
 pub fn default_luks_mapper_name() -> String {
     "Crypt-Root".to_string()
 }
@@ -1732,6 +1736,137 @@ impl DeploymentConfig {
         Ok(())
     }
 
+    /// `lvm_thin_pool_percent` is passed to lvcreate as `-l N%VG`, and the
+    /// thin pool's metadata LV is allocated from the same VG: at 100% there
+    /// are no extents left for it and lvcreate fails — after the PV and VG
+    /// already exist on a wiped disk. Hence 1–99.
+    pub(crate) fn validate_thin_pool_percent(&self) -> Result<()> {
+        let pct = self.disk.lvm_thin_pool_percent;
+        if pct == 0 || pct > MAX_THIN_POOL_PERCENT {
+            return Err(DeploytixError::ValidationError(format!(
+                "lvm_thin_pool_percent must be between 1 and {} (the pool's metadata \
+                 needs room in the volume group), got {}",
+                MAX_THIN_POOL_PERCENT, pct
+            )));
+        }
+        Ok(())
+    }
+
+    /// Per-partition `encryption` rules of [`validate`](Self::validate),
+    /// split out so they are unit-testable without a block device.
+    pub(crate) fn validate_partition_encryption(&self) -> Result<()> {
+        let partitions = &self.disk.partitions;
+
+        // Per-partition encryption requires global encryption
+        for p in partitions {
+            if p.encryption == Some(true) && !self.disk.encryption {
+                return Err(DeploytixError::ValidationError(format!(
+                    "Partition '{}' has encryption=true but global encryption is disabled",
+                    p.mount_point
+                )));
+            }
+        }
+
+        // Multi-volume LUKS: the initramfs (mountcrypt) mounts `/` and
+        // `/usr` from their LUKS containers before init runs, so neither can
+        // opt out. Every other volume may; it is then formatted and mounted
+        // as a plain filesystem through fstab.
+        let multi_luks = self.disk.encryption && !self.disk.use_lvm_thin;
+        if multi_luks {
+            for p in partitions {
+                if !p.is_encrypted(true) && (p.mount_point == "/" || p.mount_point == "/usr") {
+                    return Err(DeploytixError::ValidationError(format!(
+                        "Partition '{}' cannot set encryption = false on an encrypted install: \
+                         the initramfs mounts it from its LUKS container",
+                        p.mount_point
+                    )));
+                }
+            }
+
+            // Each container's mapper, crypttab entry and keyfile are named
+            // after it, so two volumes may not resolve to the same name.
+            let mut names = std::collections::HashMap::new();
+            for p in partitions.iter().filter(|p| p.is_encrypted(true)) {
+                let name = crate::disk::layouts::luks_volume_name_for(
+                    Some(&p.mount_point),
+                    &p.effective_label(),
+                );
+                if let Some(other) = names.insert(name.to_lowercase(), &p.mount_point) {
+                    return Err(DeploytixError::ValidationError(format!(
+                        "Partitions '{}' and '{}' would both be the LUKS volume Crypt-{}; \
+                         give one of them a different label",
+                        other, p.mount_point, name
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The ZFS rules of [`validate`](Self::validate), split out so they are
+    /// unit-testable without a block device. All of them hold before
+    /// anything is written to the disk.
+    pub(crate) fn validate_zfs(&self) -> Result<()> {
+        let data_zfs = self.disk.filesystem == Filesystem::Zfs;
+        let boot_zfs = self.disk.boot_filesystem == Filesystem::Zfs;
+
+        // ZFS manages its own volumes; LVM thin provisioning is redundant and
+        // unsupported when the data filesystem is ZFS.
+        if self.disk.use_lvm_thin && data_zfs {
+            return Err(DeploytixError::ValidationError(
+                "LVM thin provisioning is not supported with ZFS (ZFS manages its own volumes)"
+                    .to_string(),
+            ));
+        }
+
+        // `Installer::storage()` tests encryption before ZFS, so a ZFS +
+        // encryption config would take the multi-volume LUKS path and get
+        // LUKS + a pool per mapper, which nothing downstream (initramfs hooks,
+        // fstab, the bootloader) knows how to boot. Neither LUKS-under-ZFS nor
+        // ZFS native encryption is implemented, so refuse the combination.
+        if self.zfs_encryption_conflict() {
+            return Err(DeploytixError::ValidationError(
+                "Encryption is not supported with a ZFS data filesystem yet \
+                 (neither LUKS under ZFS nor ZFS native encryption is implemented); \
+                 pick btrfs/ext4/xfs/f2fs for encryption, or turn encryption off"
+                    .to_string(),
+            ));
+        }
+
+        // A ZFS /boot is a pool (`bpool`). Only the ZFS mounter knows how to
+        // mount one; every other storage path would `mount` the partition,
+        // which cannot mount a vdev.
+        if boot_zfs && !data_zfs {
+            return Err(DeploytixError::ValidationError(
+                "boot_filesystem = \"zfs\" requires filesystem = \"zfs\" as well; \
+                 pick another boot filesystem"
+                    .to_string(),
+            ));
+        }
+
+        // boot_encryption is LUKS1 only - boot_filesystem must not be ZFS
+        // (ZFS on /boot with LUKS1 is unsupported)
+        if self.disk.boot_encryption && boot_zfs {
+            return Err(DeploytixError::ValidationError(
+                "ZFS is not supported as the boot filesystem when boot encryption (LUKS1) is enabled".to_string(),
+            ));
+        }
+
+        // On ZFS, /home is the dataset rpool/home inside the one data pool,
+        // not a partition of its own. Pinning a partition and recreating
+        // rpool around it would destroy the pool, home included.
+        if self.disk.recovery.reuse_home && data_zfs {
+            return Err(DeploytixError::ValidationError(
+                "recovery.reuse_home is not supported with ZFS \
+                 (home is a dataset inside the pool, not a partition that can be kept)"
+                    .to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
     /// Validate the configuration
     pub fn validate(&self) -> Result<()> {
         // Check device exists
@@ -1792,39 +1927,10 @@ impl DeploymentConfig {
             ));
         }
 
-        // ZFS manages its own volumes; LVM thin provisioning is redundant and
-        // unsupported when the data filesystem is ZFS.
-        if self.disk.use_lvm_thin && self.disk.filesystem == Filesystem::Zfs {
-            return Err(DeploytixError::ValidationError(
-                "LVM thin provisioning is not supported with ZFS (ZFS manages its own volumes)"
-                    .to_string(),
-            ));
-        }
-
-        // `Installer::storage()` tests encryption before ZFS, so a ZFS +
-        // encryption config would take the multi-volume LUKS path and get
-        // LUKS + mkfs.zfs, which nothing downstream (initramfs hooks, fstab,
-        // the bootloader) knows how to boot. Neither LUKS-under-ZFS nor ZFS
-        // native encryption is implemented, so refuse the combination.
-        if self.zfs_encryption_conflict() {
-            return Err(DeploytixError::ValidationError(
-                "Encryption is not supported with a ZFS data filesystem yet \
-                 (neither LUKS under ZFS nor ZFS native encryption is implemented); \
-                 pick btrfs/ext4/xfs/f2fs for encryption, or turn encryption off"
-                    .to_string(),
-            ));
-        }
+        self.validate_zfs()?;
 
         if let Some(msg) = self.tkg_kernel_conflict() {
             return Err(DeploytixError::ValidationError(msg));
-        }
-
-        // boot_encryption is LUKS1 only - boot_filesystem must not be ZFS
-        // (ZFS on /boot with LUKS1 is unsupported)
-        if self.disk.boot_encryption && self.disk.boot_filesystem == Filesystem::Zfs {
-            return Err(DeploytixError::ValidationError(
-                "ZFS is not supported as the boot filesystem when boot encryption (LUKS1) is enabled".to_string(),
-            ));
         }
 
         // Integrity requires encryption
@@ -1841,13 +1947,7 @@ impl DeploymentConfig {
             ));
         }
 
-        // lvm_thin_pool_percent must be 1–100 (passed as N%VG to lvcreate)
-        if self.disk.lvm_thin_pool_percent == 0 || self.disk.lvm_thin_pool_percent > 100 {
-            return Err(DeploytixError::ValidationError(format!(
-                "lvm_thin_pool_percent must be between 1 and 100, got {}",
-                self.disk.lvm_thin_pool_percent
-            )));
-        }
+        self.validate_thin_pool_percent()?;
 
         // Swap file requires btrfs or ext4 filesystem
         if self.disk.swap_type == SwapType::FileZram
@@ -1927,15 +2027,7 @@ impl DeploymentConfig {
 
         self.validate_recovery(partitions)?;
 
-        // Per-partition encryption requires global encryption
-        for p in partitions {
-            if p.encryption == Some(true) && !self.disk.encryption {
-                return Err(DeploytixError::ValidationError(format!(
-                    "Partition '{}' has encryption=true but global encryption is disabled",
-                    p.mount_point
-                )));
-            }
-        }
+        self.validate_partition_encryption()?;
 
         // Session switching requires gaming + a desktop environment
         if self.packages.install_session_switching {
@@ -2179,6 +2271,122 @@ impl DeploymentConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thin_pool_of_the_whole_vg_is_refused() {
+        let mut c = DeploymentConfig::sample();
+        c.disk.lvm_thin_pool_percent = 100;
+        assert!(c.validate_thin_pool_percent().is_err());
+        c.disk.lvm_thin_pool_percent = 0;
+        assert!(c.validate_thin_pool_percent().is_err());
+        c.disk.lvm_thin_pool_percent = 99;
+        assert!(c.validate_thin_pool_percent().is_ok());
+        c.disk.lvm_thin_pool_percent = default_thin_pool_percent();
+        assert!(
+            c.validate_thin_pool_percent().is_ok(),
+            "the default (95) is fine"
+        );
+    }
+
+    // ── per-partition encryption ─────────────────────────────────────────
+
+    fn multi_luks_config() -> DeploymentConfig {
+        let mut c = DeploymentConfig::sample();
+        c.disk.encryption = true;
+        c.disk.use_lvm_thin = false;
+        c.disk.partitions = default_partitions();
+        c
+    }
+
+    #[test]
+    fn a_data_volume_may_opt_out_of_encryption() {
+        let mut c = multi_luks_config();
+        c.disk
+            .partitions
+            .iter_mut()
+            .find(|p| p.mount_point == "/home")
+            .unwrap()
+            .encryption = Some(false);
+        assert!(c.validate_partition_encryption().is_ok());
+    }
+
+    #[test]
+    fn root_and_usr_may_not_opt_out_of_multi_luks() {
+        for mp in ["/", "/usr"] {
+            let mut c = multi_luks_config();
+            c.disk
+                .partitions
+                .iter_mut()
+                .find(|p| p.mount_point == mp)
+                .unwrap()
+                .encryption = Some(false);
+            assert!(c.validate_partition_encryption().is_err(), "{mp}");
+        }
+    }
+
+    #[test]
+    fn two_volumes_with_the_same_luks_name_are_refused() {
+        let mut c = multi_luks_config();
+        for (mp, label) in [("/data", "DATA"), ("/srv/data", "DATA")] {
+            c.disk.partitions.push(CustomPartitionEntry {
+                mount_point: mp.into(),
+                label: Some(label.into()),
+                size_mib: 1024,
+                encryption: None,
+            });
+        }
+        let err = c.validate_partition_encryption().unwrap_err().to_string();
+        assert!(err.contains("Crypt-Data"), "{err}");
+    }
+
+    // ── ZFS validation ───────────────────────────────────────────────────
+
+    fn zfs_config() -> DeploymentConfig {
+        let mut c = DeploymentConfig::sample();
+        c.disk.filesystem = Filesystem::Zfs;
+        c.disk.boot_filesystem = Filesystem::Ext4;
+        c.disk.encryption = false;
+        c.disk.boot_encryption = false;
+        c.disk.use_lvm_thin = false;
+        c.disk.use_subvolumes = false;
+        c
+    }
+
+    #[test]
+    fn plain_zfs_passes_the_zfs_rules() {
+        assert!(zfs_config().validate_zfs().is_ok());
+        let mut c = zfs_config();
+        c.disk.boot_filesystem = Filesystem::Zfs;
+        assert!(
+            c.validate_zfs().is_ok(),
+            "a ZFS boot pool on a ZFS install is fine"
+        );
+    }
+
+    #[test]
+    fn validate_zfs_refuses_encryption() {
+        let mut c = zfs_config();
+        c.disk.encryption = true;
+        let err = c.validate_zfs().unwrap_err().to_string();
+        assert!(err.contains("Encryption is not supported"), "{err}");
+    }
+
+    #[test]
+    fn a_zfs_boot_needs_a_zfs_data_filesystem() {
+        let mut c = zfs_config();
+        c.disk.filesystem = Filesystem::Ext4;
+        c.disk.boot_filesystem = Filesystem::Zfs;
+        let err = c.validate_zfs().unwrap_err().to_string();
+        assert!(err.contains("boot_filesystem"), "{err}");
+    }
+
+    #[test]
+    fn recovery_is_refused_on_zfs() {
+        let mut c = zfs_config();
+        c.disk.recovery.reuse_home = true;
+        let err = c.validate_zfs().unwrap_err().to_string();
+        assert!(err.contains("reuse_home"), "{err}");
+    }
 
     // ── ZFS + encryption is refused (H-2) ────────────────────────────────
 

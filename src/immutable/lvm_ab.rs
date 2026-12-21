@@ -304,6 +304,71 @@ fn set_pointer_sed(file: &str, slot: &str, roothash: &str) -> String {
     )
 }
 
+/// `template` (an `/etc/default/grub`) with its pointer set to `slot` and
+/// `roothash`, or `None` when it carries no pointer tokens to set.
+pub fn point_template_at(template: &str, slot: &str, roothash: &str) -> Option<String> {
+    if !template.contains("deploytix.slot=") || !template.contains("deploytix.roothash=") {
+        return None;
+    }
+    let replace = |text: &str, key: &str, value: &str| -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(i) = rest.find(key) {
+            out.push_str(&rest[..i + key.len()]);
+            out.push_str(value);
+            let after = &rest[i + key.len()..];
+            let end = after.find([' ', '"', '\n']).unwrap_or(after.len());
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+        out
+    };
+    let with_slot = replace(template, "deploytix.slot=", slot);
+    Some(replace(&with_slot, "deploytix.roothash=", roothash))
+}
+
+/// [`set_pointer_sed`], then a check that `file` now names `roothash`.
+///
+/// A sed whose pattern matches nothing succeeds without changing anything; a
+/// missing `deploytix.roothash=` token must fail instead of booting the next
+/// time with whatever hash the file had before.
+pub fn set_pointer_checked_cmd(file: &str, slot: &str, roothash: &str) -> String {
+    format!(
+        "{sed} && grep -q 'deploytix.slot={slot}' {file} && grep -q 'deploytix.roothash={roothash}' {file}",
+        sed = set_pointer_sed(file, slot, roothash)
+    )
+}
+
+/// Shell for `reinstall-grub`, run right after its `grub-mkconfig`: put the
+/// pointer recorded in the slot state file back into `grub.cfg`.
+///
+/// `grub-mkconfig` rebuilds the command line from `/etc/default/grub`, which
+/// can be older than the last slot activation (and, before the first update,
+/// was the install's placeholder). The state file on `/boot` is the
+/// authority; a `grub.cfg` that names no real hash cannot boot, because
+/// `verity-ab` refuses it.
+pub const REAPPLY_POINTER_SHELL: &str = r#"
+# LVM immutable A/B: the boot pointer comes from the slot state, not from
+# whatever /etc/default/grub last said.
+state=/boot/deploytix-slots.conf
+if [ -r "$state" ]; then
+    active=$(sed -n 's/^active=//p' "$state")
+    case "$active" in
+        A|a) hash=$(sed -n 's/^roothash_a=//p' "$state") ;;
+        *)   hash=$(sed -n 's/^roothash_b=//p' "$state") ;;
+    esac
+    if [ -z "$active" ] || [ -z "$hash" ]; then
+        echo "reinstall-grub: $state names no active slot hash" >&2
+        exit 1
+    fi
+    sed -i "s|deploytix.slot=[^ \"]*|deploytix.slot=$active|g; s|deploytix.roothash=[^ \"]*|deploytix.roothash=$hash|g" /boot/grub/grub.cfg
+    if ! grep -q "deploytix.roothash=$hash" /boot/grub/grub.cfg; then
+        echo "reinstall-grub: grub.cfg has no deploytix.roothash= to repoint" >&2
+        exit 1
+    fi
+fi
+"#;
+
 /// Make `slot` (with its `roothash`) the default boot by rewriting the pointer
 /// tokens in `/boot/grub/grub.cfg` (authoritative) and, best-effort, in
 /// `/etc/default/grub`. No `grub-mkconfig` — the live root is a dm-verity device
@@ -659,6 +724,108 @@ fn slot_fs(fs: &Filesystem) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── template / grub.cfg pointer (fix: roothash=0 sealed in the template) ──
+
+    #[test]
+    fn point_template_at_replaces_the_placeholder_pointer() {
+        let template = "GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet root=/dev/mapper/x deploytix.slot=A deploytix.roothash=0 ro\"\n";
+        let out = point_template_at(template, "A", "abc123").unwrap();
+        assert!(
+            out.contains("deploytix.slot=A deploytix.roothash=abc123 ro\""),
+            "{out}"
+        );
+        assert!(!out.contains("roothash=0"), "{out}");
+        // A pointer at the end of the quoted value.
+        let tail = "X=\"deploytix.slot=B deploytix.roothash=0\"\n";
+        assert_eq!(
+            point_template_at(tail, "A", "ff").unwrap(),
+            "X=\"deploytix.slot=A deploytix.roothash=ff\"\n"
+        );
+    }
+
+    #[test]
+    fn point_template_at_refuses_a_template_without_tokens() {
+        assert!(point_template_at("GRUB_CMDLINE_LINUX_DEFAULT=\"quiet\"\n", "A", "ff").is_none());
+    }
+
+    fn run_sh(script: &str) -> bool {
+        std::process::Command::new("sh")
+            .args(["-c", script])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("deploytix-lvmab-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The old finalize sed ended in `|| true`, so a grub.cfg with no
+    /// pointer tokens "succeeded" and kept booting the placeholder.
+    #[test]
+    fn the_checked_pointer_command_fails_when_there_is_nothing_to_patch() {
+        let d = scratch("checked");
+        let cfg = d.join("grub.cfg");
+        std::fs::write(&cfg, "linux /vmlinuz root=/dev/mapper/x ro\n").unwrap();
+        assert!(!run_sh(&set_pointer_checked_cmd(
+            cfg.to_str().unwrap(),
+            "A",
+            "abc"
+        )));
+
+        std::fs::write(
+            &cfg,
+            "linux /vmlinuz deploytix.slot=A deploytix.roothash=0 ro\n",
+        )
+        .unwrap();
+        assert!(run_sh(&set_pointer_checked_cmd(
+            cfg.to_str().unwrap(),
+            "A",
+            "abc"
+        )));
+        let patched = std::fs::read_to_string(&cfg).unwrap();
+        assert!(patched.contains("deploytix.roothash=abc ro"), "{patched}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// reinstall-grub's grub-mkconfig restores whatever /etc/default/grub
+    /// says; the snippet after it must put the state file's pointer back.
+    #[test]
+    fn reinstall_grub_reapplies_the_state_file_pointer() {
+        let d = scratch("reapply");
+        let state = d.join("deploytix-slots.conf");
+        let cfg = d.join("grub.cfg");
+        std::fs::write(
+            &state,
+            SlotState {
+                active: "B".into(),
+                vg: "vg0".into(),
+                roothash_a: "aaaa".into(),
+                roothash_b: "bbbb".into(),
+            }
+            .to_conf(),
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg,
+            "linux /vmlinuz deploytix.slot=A deploytix.roothash=0 ro\n",
+        )
+        .unwrap();
+        let script = REAPPLY_POINTER_SHELL
+            .replace("/boot/deploytix-slots.conf", state.to_str().unwrap())
+            .replace("/boot/grub/grub.cfg", cfg.to_str().unwrap());
+        assert!(run_sh(&script));
+        let out = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            out.contains("deploytix.slot=B deploytix.roothash=bbbb"),
+            "{out}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn session(running: &str, staged: &str) -> crate::immutable::SessionState {
         crate::immutable::SessionState {
