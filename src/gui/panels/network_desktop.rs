@@ -332,7 +332,31 @@ pub(crate) fn show_sections(
             packages.install_btrfs_tools = false;
         }
 
-        if *filesystem == Filesystem::Btrfs {
+        // The two immutable backends are mutually exclusive, and which one
+        // applies follows from the disk layout: LVM thin means the A/B
+        // dm-verity backend, otherwise btrfs means the grub-btrfs snapshot
+        // backend. Each branch below owns `immutable_root` outright, so one
+        // backend's branch never clears a choice the other just made.
+        if use_lvm_thin {
+            // grub-btrfs is rejected on LVM thin by `validate()`, and the CLI
+            // wizard never offers it there; don't offer it here either.
+            packages.install_grub_btrfs = false;
+
+            ui.checkbox(
+                &mut packages.immutable_root,
+                "Transactional immutable root (A/B dual-slot, dm-verity read-only /)",
+            );
+            if packages.immutable_root {
+                widgets::info_text(
+                    ui,
+                    "Two root LVs (A/B); each slot's root (including /usr) is mounted \
+                     read-only and dm-verity integrity-checked. `deploytix update` builds \
+                     the inactive slot and flips the boot pointer on reboot; \
+                     `deploytix rollback` flips back. Direct `pacman -Syu` is blocked.",
+                );
+            }
+            ui.add_space(theme::SPACING_XS);
+        } else if *filesystem == Filesystem::Btrfs {
             ui.checkbox(
                 &mut packages.install_grub_btrfs,
                 "grub-btrfs (bootable snapshot menu entries)",
@@ -367,31 +391,8 @@ pub(crate) fn show_sections(
                 packages.immutable_root = false;
             }
         } else {
-            packages.install_grub_btrfs = false;
-            if !use_lvm_thin {
-                packages.immutable_root = false;
-            }
-        }
-
-        // LVM thin backend: A/B dual-slot dm-verity immutable root. Offered when
-        // LVM thin is selected (grub-btrfs is not available on that layout).
-        if use_lvm_thin {
-            ui.checkbox(
-                &mut packages.immutable_root,
-                "Transactional immutable root (A/B dual-slot, dm-verity read-only /)",
-            );
-            if packages.immutable_root {
-                widgets::info_text(
-                    ui,
-                    "Two root LVs (A/B); each slot's root (including /usr) is mounted \
-                     read-only and dm-verity integrity-checked. `deploytix update` builds \
-                     the inactive slot and flips the boot pointer on reboot; \
-                     `deploytix rollback` flips back. Direct `pacman -Syu` is blocked.",
-                );
-            }
-            ui.add_space(theme::SPACING_XS);
-        } else if *filesystem != Filesystem::Btrfs {
             // Neither backend applies.
+            packages.install_grub_btrfs = false;
             packages.immutable_root = false;
         }
     });
